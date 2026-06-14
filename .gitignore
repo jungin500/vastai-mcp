@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.env
+.DS_Store
+*.pem
+state/secrets*
+.venv/
+*.egg-info/
+e2e/sandbox/
+e2e/stderr.log
+state/ledger.jsonl
+state/mcp-config.json
+raw-captures/
+e2e/transcript.jsonl
+state/*.log

@@ -1,0 +1,141 @@
+# MCP Design — `vastai-mcp` (local GPU-infra management server)
+
+Design for a local MCP server that wraps the `vastai` CLI into safe, agent-friendly tools. This is the **design appendix**; implementation follows. Every tool maps to verified CLI behavior from [`AGENTS.md`](../AGENTS.md).
+
+> Implementation note: build with a Python MCP SDK (e.g. `fastmcp`). Tools shell out to `vastai … --raw` (or call the REST API directly — `vastai --curl` prints the exact request; e.g. `search offers` is `POST /api/v0/bundles/`). Confirm SDK specifics via Context7 at build time.
+
+## Design principles
+1. **Read-vs-mutate split.** Read tools are always safe; mutate tools (`create`/`destroy`/`start`/`stop`) pass through a **policy guard**.
+2. **The CLI's gaps are the MCP's value.** Two things the CLI lacks and the MCP must add: **(a) budget burn-rate / runway**, **(b) normalized live telemetry** (CPU/RAM/VRAM/top-procs), since `vastai execute` is broken and in-container counters report host totals.
+3. **Single source of truth.** All mutations append to `state/ledger.jsonl` and set a label prefix, so concurrent agents never lose track of ownership.
+4. **Never leak secrets.** Strip `instance_api_key` from any create response before returning.
+
+## Tool surface
+
+### Read / discovery
+| Tool | Params | CLI mapping | Notes |
+|---|---|---|---|
+| `search_offers` | `query, sort='dph_total', type='on-demand', limit` | `search offers '<q>' -o <sort> --type <type> --limit N --raw` | normalize to `{id,gpu,num_gpus,gpu_ram,dph_total,reliability,geo,direct_port_count,cuda}`; expose the default-filter / `-n` toggle |
+| `list_instances` | `status?, with_telemetry=true` | `show instances-v1 --raw` | returns utilization fields inline (no SSH) |
+| `get_instance` | `id` | `show instance <id> --raw` | full record incl. connection endpoints |
+| `instance_telemetry` | `id, deep=false` | shallow: API fields; **deep**: `ssh … 'nvidia-smi …; top; free; ps'` | normalize CPU/RAM/VRAM/topN; use `cpu_cores_effective`+`gpu_frac` for **quota** (in-container `nproc`/`free` = host totals) |
+| `budget_status` | – | `scripts/budget.py` logic | `{credit, burn_rate_usd_per_hr, runway_hours, per_instance[]}` |
+| `spend_history` | `start, end` | `show invoices-v1 --charges --raw -s <start> -e <end>` | `--charges` mandatory; default window 7d |
+| `get_logs` | `id, tail=200, filter?` | `logs <id> --tail N --filter P` | running instances |
+
+### Mutate (through policy guard)
+| Tool | Params | CLI mapping | Guard |
+|---|---|---|---|
+| `create_instance` | `offer_id, image, disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, price_per_hour?, force=False` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (bypassed when `force=True`); ledger `create`; strip `instance_api_key` |
+| `destroy_instance` | `id, force=False` | `destroy instance <id> -y` | label-prefix check only (NOT a ledger lookup); `force=True` overrides; ledger `destroy` |
+| `run_remote` | `id, command` | **`ssh …` (NOT `vastai execute`)** | execute is broken in 1.0.13 |
+
+**Planned (not yet implemented):**
+| Tool | Notes |
+|---|---|
+| `destroy_all_labeled` | bulk teardown / deadman — planned |
+| `stop_instance` / `start_instance` | `stop|start instance <id>`; note: stop → `exited` — planned |
+| `copy_files` | `scp -P <direct_port> …`; `vastai copy` local↔instance fails (`Unknown module`) — planned |
+
+## Policy guard (config)
+```
+max_concurrent_instances   # soft cap on simultaneous rentals (overridable via force=True or set_limits)
+max_burn_usd_per_hr        # refuse create that pushes total burn above this (overridable)
+min_runway_hours           # refuse create if credit/burn < this (overridable)
+label_prefix               # e.g. "agentfleet-"; every instance must carry it
+deadman_ttl_minutes        # optional auto-destroy per instance
+require_credit_only        # (planned) refuse to run against a card-billable account
+```
+On every `create`, recompute `budget_status` first and **fail closed** if a limit is exceeded. Every refusal names the exact override path: the `set_limits(...)` call to raise the cap AND/OR `force=True` on the tool call.
+
+## Override model (v1.4)
+
+Guards are **soft and overridable** — never a hard block:
+- `create_instance(force=True)` — bypasses `max_concurrent` / `max_dph` / `min_runway` checks for that one call.
+- `create_instance(price_per_hour=<float>)` — supply the price explicitly when the offer is not in the session cache.
+- `destroy_instance(force=True)` — destroys an instance whose label does not carry the server prefix (e.g. a manually-created box).
+
+When a guard fires, the error message always names the specific relief valve: which `set_limits(...)` argument to raise, and whether `force=True` applies.
+
+## Auth model
+Mint a **least-privilege API key** for the server `[D]`:
+`create api-key --permissions '{"api": {"instance_read": true, "instance_write": true, "user_read": true}}'`
+— enough for the full lifecycle + budget reads, without billing mutations or team access. Keep the key out of tool outputs.
+
+## Known CLI behaviors the server must encode (from the experiment)
+- `execute` → unusable; route remote commands to SSH.
+- `copy` local↔instance → broken; route to `scp`.
+- `show instances` deprecated → `show instances-v1`.
+- `metrics gpu` / `show machines` → 401 for renter keys → derive market stats by aggregating `search offers`.
+- live CPU/RAM from inside the container = **host totals**, not quota.
+- `stop` → `exited` (not `stopped`); `exited` during provisioning is terminal-bad — disambiguate by tracking intent in the ledger.
+
+## Phasing
+- **v1 (renter core):** `search_offers`, `list_instances`, `instance_telemetry`, `budget_status`, `create_instance`, `destroy_instance`, `run_remote`, `copy_files`, `get_logs`. Covers the user's four requirements end-to-end.
+- **v2:** volumes/templates, `spend_history` analytics, deadman/TTL automation, multi-account.
+- **v3:** serverless endpoints/workergroups (only if workloads need autoscaled inference).
+
+## Operational safety & recovery (v1.1)
+
+### 1. Disconnect recovery
+
+A real field incident (see [`docs/FIELD-REPORT-2026-06-13.md`](FIELD-REPORT-2026-06-13.md)) hit a mid-session MCP disconnect while a paid instance was live. When the MCP connection dropped, the `mcp__vastai__*` tools became unavailable to the client. Recovery procedure:
+
+```bash
+vastai show instances --raw        # locate the running instance id
+vastai destroy instance <id> -y    # tear it down without the MCP layer
+```
+
+The MCP server is **stateless** and reconnects cleanly on restart. Client auto-reconnect (e.g. reconnecting a dropped stdio transport) is a Claude Code concern, not the server's responsibility.
+
+**Key principle:** a server-side watchdog is NOT a sufficient safety mechanism — it dies with the server. The teardown safety must be independent of both the client and the server.
+
+### 2. Money-safety self-destruct (the independent safety)
+
+`create_instance` now accepts a `max_lifetime_minutes` parameter (default `180`; configurable via env `VASTAI_MCP_MAX_LIFETIME_MIN`; pass `0` to disable). When set, it bakes a **detached timer** into the instance's `onstart` script that, after the TTL elapses, halts the container by killing PID 1. A halted container transitions to `exited`, at which point GPU billing stops — so a disconnected or dead client or server cannot leave GPU billing running indefinitely.
+
+> **[UNVERIFIED — pending a live test once a concurrency slot is free]** The PID-1-kill halt mechanism described above has not yet been confirmed in a live paid instance. Treat as designed behavior until validated.
+
+### 3. Storage-accurate pricing
+
+`search_offers` now takes a `disk_gb` parameter (default `10`) and prices storage via the CLI `--storage` flag. Each offer in the response includes:
+
+| Field | Meaning |
+|---|---|
+| `price_per_hour` | Total hourly cost (GPU + storage) |
+| `gpu_per_hour` | GPU-only component |
+| `storage_per_hour` | Storage component for the requested `disk_gb` |
+| `priced_for_disk_gb` | The `disk_gb` value used in the calculation |
+
+`create_instance` computes the price for the **actual** `disk_gb` requested as `gpu_per_hour + storage_cost × disk_gb / 730`. Both the policy guard and the returned `price_per_hour`/`storage_per_hour` reflect real billing, not the CLI default.
+
+This fixes the field-report pricing delta: `$0.1547` quoted at the CLI default 5 GiB vs `$0.1644` actually billed at 40 GiB.
+
+### 4. Creation visibility (v1.3)
+
+Watching a `create_instance` call complete requires a dedicated polling tool — `get_logs` returns a CLI traceback before the instance is running, and `cur_state` in the API record only ever reflects the *intended* state (`running`), not the live provisioning progress.
+
+**`creation_status(instance_id)`** is the right tool to poll during a create. It returns:
+
+| Field | Meaning |
+|---|---|
+| `actual_status` | Raw API value: `null` → `loading` → `running` |
+| `phase` | Human label: `scheduling` / `pulling image & building` / `running` |
+| `progress` | Live `status_msg` — docker layer lines, buildkit steps, "success, running \<image\>/ssh" |
+| `intended_status` | Always `running` for a freshly created instance (not useful for progress) |
+| `elapsed_seconds` | Seconds since the MCP create call |
+| `ready` | `true` once `actual_status == "running"` |
+
+**`wait_for_running`** uses `creation_status` internally and now times out after **600 s** (was 240 s). Its return value includes `last_progress`. On timeout it distinguishes two failure modes:
+- *"still provisioning (last: …)"* — the instance is in `loading` but took too long; may still come up.
+- *"never started loading → host wedged, destroy & retry"* — `actual_status` never left `null`/`scheduling`; the host is stuck and billing is live; destroy immediately and retry on a different offer.
+
+**`get_logs` pre-running behavior** — before `actual_status` reaches `running`, `get_logs` now returns a `note` field ("logs not available yet … use `creation_status()`") instead of a raw Python traceback from the CLI.
+
+### 5. Still queued (planned, not yet implemented)
+
+Future work — not present in v1.2:
+
+- **`ssh_command` in `instance_details`** — a ready-to-paste SSH command string so the user never has to reconstruct port/key args manually.
+- **`run_remote` long/background builds** — a `timeout_seconds` param plus a `nohup`-based pattern for fire-and-forget commands that outlive the MCP call.
+- **`cost_so_far_usd` in `instance_details`** — real-time cost accrued: `uptime_hours × dph_total`, surfaced alongside instance metadata.

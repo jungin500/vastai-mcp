@@ -1,0 +1,89 @@
+# Changelog — vastai-mcp
+
+A local **MCP server + agent docs** for renting and managing Vast.ai GPU instances safely from Claude (or any MCP client).
+
+---
+
+## v1.6 — 2026-06-14 — Auto-disable Vast tmux (SSH commands run cleanly)
+
+**Root cause of `run_remote`/`gpu_telemetry` command failures:** Vast wraps SSH logins in a tmux session that needs a TTY, so non-interactive commands die at the tmux step (`open terminal failed: not a terminal`; a stale session makes it `duplicate session: ssh_tmux`). Fix: `touch ~/.no_auto_tmux`.
+
+- 🧩 **Onstart marker.** Every MCP-created instance runs `touch /root/.no_auto_tmux` at boot, so SSH commands are never wrapped in tmux.
+- 🔧 **Auto-heal in `_ssh`.** If a command fails with the tmux signature, the server disables auto-tmux via a one-shot PTY (`ssh -tt` → `touch ~/.no_auto_tmux` + `tmux kill-server`) and retries — self-fixing instances created before this (or outside the MCP). Result includes `tmux_auto_disabled: true` when it heals.
+
+## v1.5 — 2026-06-14 — Fix MCP disconnections (stability)
+
+**Root cause (found in the real Claude Code MCP session log):** an SSH command in `_ssh` ran ~61 s and hit `subprocess.run(timeout=60)`, raising an **uncaught `subprocess.TimeoutExpired`**; the exception propagated into fastmcp's tool dispatch and **closed the stdio session** (`-32000 Connection closed`), forcing a reconnect. (Not stdout pollution; not event-loop blocking — fastmcp runs sync tools in a worker thread.)
+
+- 🩹 **No subprocess exception can close the session anymore.** `_run` and `_ssh` catch `TimeoutExpired`/`OSError` and return a structured non-zero result instead of raising; `create_instance`/`destroy_instance` wrap their CLI calls too.
+- ⏱️ **Every tool is capped under the client's ~60 s tool-timeout.** `_run`/`_vastai_json` 20 s (2 attempts); `_ssh` ≤45 s total (short per-attempt + wall-clock budget); `wait_for_running` default **600 → 30 s** — call it in a loop, or poll the fast `creation_status()`, for long image pulls instead of one long blocking wait.
+
+_Diagnosed by 3 parallel investigators (transport / event-loop-timeouts / logs)._
+
+## v1.4 — 2026-06-13 — No hard dead-ends + resilience
+
+**Principle: every safety measure is soft and overridable — never a hard block.**
+
+### Override model (no hard dead-ends)
+- `create_instance` gains `force: bool=False` — bypasses spend-cap guards (`max_concurrent` / `max_dph` / `min_runway`) for that one call. Every refusal message now names the exact way through: the `set_limits(...)` call to raise the cap, AND/OR `force=True`.
+- `create_instance` gains `price_per_hour: float|None` — supply a price when the offer isn't in the session cache (avoids a hard "price unknown" rejection).
+- `destroy_instance` gains `force: bool=False` — destroys an instance whose label does not carry the server prefix (e.g. a manually-created box the ledger never saw).
+
+### Graceful degradation (resilience)
+- `_vastai_json` retries transient CLI failures (3 attempts, exponential back-off).
+- `budget_status`, `instance_details`, `creation_status` return structured `{error/found/phase}` dicts instead of raising on a bad id or API blip.
+- `wait_for_running` tolerates up to 3 consecutive poll failures before aborting a long wait.
+- `run_remote` does a status pre-check — returns immediately if the instance is not running, preventing the previous 84 s SSH retry storm.
+- `gpu_telemetry` and `run_remote` include actionable `hint` fields when they cannot complete.
+- `_instances_list` no longer masks a total API failure as an empty list.
+
+### Security
+- `create_instance` now **explicitly** strips `instance_api_key` from the response (was implicit/undocumented).
+
+## v1.3 — 2026-06-13 — Creation visibility
+
+- 🔭 **New tool `creation_status(instance_id)`** — returns `{actual_status, phase, progress, intended_status, elapsed_seconds, ready}`. `phase` is one of `scheduling / pulling image & building / running`; `progress` is the live `status_msg` (docker layer pulls, buildkit steps, "success, running …"). Use this — not `get_logs` — to watch a create in progress.
+- ⏱️ **`wait_for_running` upgraded** — default timeout raised `240 → 600 s`; return value now includes `last_progress` (the final `status_msg`). On timeout it distinguishes "still provisioning (last: …)" from "never started loading → host wedged, destroy & retry".
+- 🪵 **`get_logs` pre-running guard** — instead of propagating a raw Python traceback from the CLI, returns a clean `note` field: "logs not available yet … use `creation_status()`" when the instance isn't running yet.
+
+## v1.2 — 2026-06-13 — Runtime-adjustable spend guards
+
+- 🎚️ **On-the-fly limits.** Guard caps (`max_concurrent`, `max_dph`, `min_runway_hours`, `max_lifetime_min`) are now read from a runtime config file (`state/mcp-config.json`) on **every** call — change them **without restarting the server**. Precedence: config file > env > defaults.
+- 🛠️ **New tools:** `get_limits` (show effective caps) and `set_limits(...)` (change them live, persisted to the file). Operator control — raising a cap is a deliberate spend authorization.
+- ℹ️ *One-time:* you must restart the MCP once to load this version; after that, all limit changes are live (no restart). Surfaced by a real multi-agent session where `max_concurrent` couldn't be bumped on the fly.
+
+## v1.1 — 2026-06-13 — Hardening from first real billable session
+
+Triaged from a real field report (`docs/FIELD-REPORT-2026-06-13.md`).
+
+- 🛡️ **Money-safety self-destruct.** `create_instance` now accepts `max_lifetime_minutes` (default **180**) and bakes a timer into the instance so it **halts itself after the TTL** — a disconnected/crashed client *or* server can no longer leave a GPU quietly billing. Env: `VASTAI_MCP_MAX_LIFETIME_MIN`; pass `0` to disable.
+  - ⚠️ *The halt mechanism is shipped but not yet live-verified — one ~5-min test pending a free concurrency slot.*
+- 💲 **Storage-accurate pricing.** `search_offers(disk_gb=…)` now prices storage for the disk you'll actually rent and returns a breakdown (`price_per_hour` = `gpu_per_hour` + `storage_per_hour`, plus `priced_for_disk_gb`). `create_instance` quotes/guards on the real billed rate. Fixes a quoted-vs-billed mismatch (e.g. $0.1547 → $0.1644).
+- 📄 **Docs.** Added the field report, an "Operational safety & recovery" section in `docs/MCP-DESIGN.md`, and a README pointer.
+- 🔌 **Disconnect recovery (documented).** If the MCP drops while an instance is live, tear it down with the standalone CLI: `vastai show instances --raw` → `vastai destroy instance <id> -y`.
+
+_Queued for next:_ ready-to-paste `ssh_command` in `instance_details`; `run_remote` support for long/background builds; `cost_so_far_usd`.
+
+## v1.0 — 2026-06-13 — Initial release
+
+- ⚙️ **MCP server** (fastmcp, **10 tools**): `search_offers`, `list_instances`, `instance_details`, `budget_status`, `gpu_telemetry`, `run_remote`, `get_logs`, `create_instance`, `wait_for_running`, `destroy_instance`.
+- 🔒 **Guarded spend** (fail-closed): label prefix, max-concurrent, max-$/hr, runway floor — refuses anything that would overspend.
+- 📊 **Value over the raw CLI:** budget burn-rate / runway math, and live GPU telemetry over SSH.
+- 🐞 **Fixed the big SSH gotcha:** Vast injects your key into `authorized_keys` with non-root ownership, so sshd silently rejects it — we re-own/inject via onstart, making SSH telemetry reliable.
+- 📚 **Docs:** `AGENTS.md` agent cheatsheet, per-command-group references (`docs/sections/`), and a `scripts/budget.py` helper.
+- ✅ **Verified** end-to-end via a headless Haiku usability test (full search→create→telemetry→destroy).
+
+---
+
+### How to use
+
+Register it once (global / your account):
+```bash
+claude mcp add vastai -s user \
+  -e VASTAI_MCP_MAX_DPH=0.30 -e VASTAI_MCP_MAX_CONCURRENT=1 \
+  -- uv run --project /ABS/PATH/vastai-mcp/mcp-server \
+       python /ABS/PATH/vastai-mcp/mcp-server/server.py
+```
+Verify with `claude mcp list`; tools appear as `mcp__vastai__*`. Start read-only: `budget_status`, `search_offers`. Requires the `vastai` CLI authenticated (`vastai set api-key …`) and an SSH key registered.
+
+> 💸 It spends real money. The guards cap per-instance price, concurrency, and runway, and instances self-destruct after their TTL — but always confirm teardown (`destroy_instance`) when done.

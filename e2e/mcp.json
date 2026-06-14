@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "vastai": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "/ABS/PATH/vastai-mcp/mcp-server",
+        "python",
+        "/ABS/PATH/vastai-mcp/mcp-server/server.py"
+      ],
+      "env": {
+        "VASTAI_MCP_MAX_DPH": "0.30",
+        "VASTAI_MCP_MAX_CONCURRENT": "1",
+        "VASTAI_MCP_LABEL_PREFIX": "mcp-"
+      }
+    }
+  }
+}
