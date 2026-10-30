@@ -4,6 +4,33 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## Pending — for the next session
+
+Carried-over, not-yet-done items:
+
+- 🧪 **Live-verify the self-destruct TTL halt.** The onstart `kill -9 1` halt (v1.1) ships but is **not yet live-verified** — needs one ~5-min paid test in a free concurrency slot.
+- 🧪 **Live-verify the tmux auto-heal** (v1.6 `_ssh` self-fix) against an instance created before the onstart marker existed.
+- 🧰 **Queued tools:** `cost_so_far_usd`; `run_remote` support for long/background builds; ready-to-paste ssh endpoint (`ssh_command`) in `instance_details`.
+
+---
+
+## v1.7 — 2026-10-30 — Server survives ssh timeouts; offer lookup by id; datacenter filter
+
+- **Fix (root cause of today's MCP death):** `ssh` and `vastai` children inherited the server's
+  stdin, which is the MCP JSON-RPC pipe. A long `run_remote` (`sleep 40; tail …`) let ssh read the
+  client's next frames and forward them to the remote shell → "Connection closed", all tools gone.
+  Children now get `stdin=/dev/null` (ssh also `-n`). Offline test proves stdin is untouched.
+- `run_remote(timeout_seconds=30, max 40)`: whole call stays under ~50 s; a timeout returns
+  `{"timed_out": true, "hint": "nohup … & then poll"}`. ssh adds ServerAlive 5 s × 2, ConnectTimeout 8.
+- `create_instance`: an offer not seen by this session's `search_offers` is looked up by id
+  (`vastai search offers -n rentable=true --storage <disk>`, ~2.2k rows, ~3.5 s) before refusing;
+  `search offers id=X` returns `[]` (measured). All caps still apply.
+- `search_offers(datacenter=False, vms_enabled=None, verified=True)`; each offer returns
+  `datacenter` (hosting_type==1) and `vms_enabled`.
+- **No VM create path:** vastai CLI 1.0.13 `create instance` has no VM flag (only `--template_hash`,
+  `--ssh/--jupyter`, `--args`); `vms_enabled` is informational only.
+- `mcp-server/test_offline.py`: 11 offline checks. Live e2e still needs a paid instance (not run).
+
 ## v1.6 — 2026-06-14 — Auto-disable Vast tmux (SSH commands run cleanly)
 
 **Root cause of `run_remote`/`gpu_telemetry` command failures:** Vast wraps SSH logins in a tmux session that needs a TTY, so non-interactive commands die at the tmux step (`open terminal failed: not a terminal`; a stale session makes it `duplicate session: ssh_tmux`). Fix: `touch ~/.no_auto_tmux`.
