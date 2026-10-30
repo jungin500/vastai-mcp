@@ -56,7 +56,10 @@ def _run(args, timeout=20):
     # non-zero result so callers handle it as an ordinary failure. Short timeout
     # keeps any single call well under the MCP client's ~60s tool-timeout.
     try:
-        return subprocess.run(["vastai", *args], capture_output=True, text=True, timeout=timeout)
+        # stdin=DEVNULL: a child must NEVER inherit the MCP stdio stdin (it would read the
+        # client's JSON-RPC frames; `vastai destroy` even prompts y/N on it).
+        return subprocess.run(["vastai", *args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", f"`vastai {args[0] if args else ''}` timed out after {timeout}s")
     except OSError as e:
@@ -149,7 +152,11 @@ def _ssh_endpoint(inst):
     return None, None, None
 
 
-def _ssh(inst, command, timeout=30, retries=6, delay=4, max_total=45):
+# Hard ceiling for one SSH tool call (the MCP client drops calls at ~60 s).
+SSH_CALL_BUDGET_S = 45
+
+
+def _ssh(inst, command, timeout=30, retries=6, delay=4, max_total=SSH_CALL_BUDGET_S):
     # Hard-bounded wall-clock (max_total) + short per-attempt timeout so a single call
     # stays under the MCP client's ~60s tool-timeout. NEVER raises — an uncaught
     # exception closes the MCP stdio session; all failures return a structured dict.
@@ -160,25 +167,42 @@ def _ssh(inst, command, timeout=30, retries=6, delay=4, max_total=45):
         return {"mode": None, "exit_code": -1, "stdout": "",
                 "stderr": "no SSH endpoint available yet (is the instance running?)"}
     opts = ["-i", SSH_KEY, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", str(port)]
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", "-p", str(port)]
     target = f"root@{host}"
 
+    start = time.time()
+
     def _run_ssh(cmd_str, tty=False, t=timeout):
-        flags = ["-tt"] if tty else []
+        # ROOT CAUSE of the 2026-10-30 server death: ssh inherited the MCP server's
+        # stdin (the JSON-RPC pipe) and forwarded the client's next frames to the
+        # remote shell, so the server lost them and the session closed. stdin is now
+        # /dev/null (+ -n for the non-tty path), and each attempt is clipped to the
+        # remaining wall-clock budget.
+        flags = ["-tt"] if tty else ["-n"]
+        t = max(1.0, min(t, max_total - (time.time() - start)))
         try:
             return subprocess.run(["ssh", *flags, *opts, target, cmd_str],
-                                  capture_output=True, text=True, timeout=t)
-        except (subprocess.TimeoutExpired, OSError):
+                                  capture_output=True, text=True, timeout=t,
+                                  stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        except OSError:
             return None
 
-    start = time.time()
     last = None
     healed = False
     for attempt in range(retries):
         last = _run_ssh(command)
+        if last == "timeout":
+            return {"mode": mode, "exit_code": -1, "stdout": "",
+                    "stderr": f"command did not finish within {timeout}s (call budget {max_total}s)",
+                    "attempts": attempt + 1, "timed_out": True,
+                    "hint": "for long commands start them detached (nohup cmd > /root/x.log 2>&1 &) "
+                            "and poll the log with short run_remote calls"}
         if last is None:
-            return {"mode": mode, "exit_code": -1, "stdout": "", "stderr": "ssh timed out/failed",
-                    "attempts": attempt + 1, "timed_out": True}
+            return {"mode": mode, "exit_code": -1, "stdout": "", "stderr": "could not run ssh",
+                    "attempts": attempt + 1, "timed_out": False}
         if last.returncode == 0:
             break
         err = last.stderr or ""
@@ -238,6 +262,22 @@ def _build_onstart(max_lifetime_minutes=None):
     return "; ".join(parts) if parts else None
 
 
+def _lookup_offer(offer_id, disk_gb):
+    """Read-only lookup of one offer by id. `search offers id=X` returns [] (measured
+    2026-10-30), so fetch all rentable offers (-n, ~2k rows, ~3.5 s) priced for disk_gb
+    and pick the id. Returns the offer dict or None. Never raises."""
+    try:
+        rows = _vastai_json("search", "offers", "-n", "rentable=true", "--storage", str(disk_gb),
+                            "--limit", "10000", timeout=15)
+    except Exception:
+        return None
+    for o in rows if isinstance(rows, list) else []:
+        if o.get("id") is not None and int(o["id"]) == int(offer_id):
+            _OFFER_CACHE[int(offer_id)] = o
+            return o
+    return None
+
+
 # ---- tools: read-only ----
 @mcp.tool
 def budget_status() -> dict:
@@ -271,20 +311,31 @@ def budget_status() -> dict:
 @mcp.tool
 def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None = None,
                   num_gpus: int = 1, min_reliability: float = 0.95,
-                  region: str | None = None, disk_gb: int = 10, limit: int = 10) -> dict:
+                  region: str | None = None, disk_gb: int = 10, limit: int = 10,
+                  datacenter: bool = False, vms_enabled: bool | None = None,
+                  verified: bool = True) -> dict:
     """Search rentable GPU offers, cheapest first.
 
     gpu_name: e.g. "RTX_4090" (replace spaces with underscores); omit for any GPU.
     max_price_per_hour: cap on price_per_hour (GPU + storage $/hr).
     region: two-letter country code, e.g. "KR", "US".
     disk_gb: size you intend to rent — prices storage accurately for it (default 10).
+    datacenter: True = only datacenter hosts (hosting_type=1; JungIn's 2026-10-30 rule).
+    vms_enabled: True/False filters on VM-capable machines; None = no filter.
+      NOTE: create_instance cannot launch a VM-type instance (vastai CLI 1.0.13 has no
+      VM flag; VMs need a VM template via --template_hash) — the field is informational.
+    verified: default True; datacenter hosts may be unverified, pass False to include them.
     Returns {"offers": [...], "count": N, "priced_for_disk_gb": D}. Each offer has
     offer_id, gpu, num_gpus, gpu_ram_gb, price_per_hour (total = gpu_per_hour +
     storage_per_hour), gpu_per_hour, storage_per_hour, reliability, region,
     direct_port_count, cuda_version.
     """
-    q = [f"num_gpus={num_gpus}", "rentable=true", "verified=true",
+    q = [f"num_gpus={num_gpus}", "rentable=true", f"verified={'true' if verified else 'any'}",
          f"reliability>{min_reliability}", "direct_port_count>=1"]
+    if datacenter:
+        q.append("datacenter=true")
+    if vms_enabled is not None:
+        q.append(f"vms_enabled={'true' if vms_enabled else 'false'}")
     if gpu_name:
         q.append(f"gpu_name={gpu_name}")
     if max_price_per_hour:
@@ -305,6 +356,7 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
             "price_per_hour": total, "gpu_per_hour": base, "storage_per_hour": round(total - base, 4),
             "reliability": round(o.get("reliability") or 0, 3), "region": o.get("geolocation"),
             "direct_port_count": o.get("direct_port_count"), "cuda_version": o.get("cuda_max_good"),
+            "datacenter": o.get("hosting_type") == 1, "vms_enabled": bool(o.get("vms_enabled")),
         })
     return {"offers": out, "count": len(out), "priced_for_disk_gb": disk_gb}
 
@@ -401,7 +453,7 @@ def gpu_telemetry(instance_id: int) -> dict:
     Uses SSH with your key because vastai's own `execute` is broken.
     """
     try:
-        d = _vastai_json("show", "instance", str(instance_id))
+        d = _vastai_json("show", "instance", str(instance_id), timeout=8)
     except Exception:
         return {"error": "instance not found"}
     status = str(d.get("actual_status"))
@@ -414,7 +466,7 @@ def gpu_telemetry(instance_id: int) -> dict:
             hint = "check instance_details()"
         return {"error": f"instance not running (status={d.get('actual_status')})", "hint": hint}
     r = _ssh(d, "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,"
-                "temperature.gpu,power.draw --format=csv,noheader,nounits")
+                "temperature.gpu,power.draw --format=csv,noheader,nounits", timeout=15, max_total=28)
     if r["exit_code"] != 0:
         stderr = r["stderr"] or ""
         if "Permission denied" in stderr:
@@ -436,20 +488,26 @@ def gpu_telemetry(instance_id: int) -> dict:
 
 
 @mcp.tool
-def run_remote(instance_id: int, command: str) -> dict:
+def run_remote(instance_id: int, command: str, timeout_seconds: int = 30) -> dict:
     """Run a shell command inside a RUNNING instance over SSH; returns stdout/stderr/exit_code.
 
     Use this for anything inside the box — vastai's `execute` is broken in 1.0.13.
+    timeout_seconds (default 30, max 40): the command is cut off after this and a
+    structured {"timed_out": true} is returned; the whole call stays under ~50 s.
+    For anything longer, start it with nohup in the background and poll its log.
     """
+    t0 = time.time()
     try:
-        d = _vastai_json("show", "instance", str(instance_id))
+        d = _vastai_json("show", "instance", str(instance_id), timeout=8)
     except Exception:
         return {"error": "instance not found"}
     actual_status = str(d.get("actual_status"))
     if actual_status != "running":
         return {"error": "instance not running", "status": d.get("actual_status"),
                 "hint": "use wait_for_running()/creation_status() first"}
-    return _ssh(d, command)
+    budget = max(5, 48 - int(time.time() - t0))
+    t = max(1, min(int(timeout_seconds or 30), 40, budget))
+    return _ssh(d, command, timeout=t, max_total=budget)
 
 
 # ---- tools: guarded lifecycle ----
@@ -493,6 +551,10 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                 f"or pass force=True for this one call."}
     # --- price resolution ---
     offer = _OFFER_CACHE.get(int(offer_id))
+    if offer is None:
+        # Offer found outside this session (CLI / another agent): look it up by id
+        # rather than refusing (2026-10-30 "price not known" trap).
+        offer = _lookup_offer(offer_id, disk_gb)
     base = float(offer.get("dph_base") or 0) if offer else 0.0
     storage_cost = float(offer.get("storage_cost") or 0) if offer else 0.0  # $/GB/month
     storage_hr = storage_cost * disk_gb / 730.0
@@ -503,8 +565,9 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
             base = dph
             storage_hr = 0.0
         else:
-            return {"refused": True, "reason": f"price for offer {offer_id} not known in this session",
-                    "hint": "call search_offers first, or pass price_per_hour=<$/hr> to proceed "
+            return {"refused": True, "reason": f"offer {offer_id} not found among rentable offers "
+                    "(looked up by id; it may be rented or gone)",
+                    "hint": "call search_offers again, or pass price_per_hour=<$/hr> to proceed "
                             "(caps still apply unless force=True)"}
     # --- max $/hr guard ---
     if dph > lim["max_dph"]:
