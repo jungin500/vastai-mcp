@@ -18,6 +18,7 @@ os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
 os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
+_real_limits = server._limits
 
 fails = 0
 def check(name, ok, info=""):
@@ -79,6 +80,77 @@ f = server.search_offers.fn if hasattr(server.search_offers, "fn") else server.s
 o = f(datacenter=True, vms_enabled=False)
 check("datacenter/vms filters in query", "datacenter=true" in q["q"] and "vms_enabled=false" in q["q"], q["q"])
 check("offer carries datacenter/vms_enabled", o["offers"][0]["datacenter"] is True and o["offers"][0]["vms_enabled"] is True)
+
+
+# 6. spend-guard overrides are gone (JungIn LNTQ-00017): no force, no zero lifetime, no set_limits
+import inspect, json, re, asyncio
+create = server.create_instance.fn if hasattr(server.create_instance, "fn") else server.create_instance
+check("(a) create_instance has no force parameter", "force" not in inspect.signature(create).parameters)
+
+LIM = {"max_concurrent": 1, "max_dph": 0.45, "min_runway_hours": 1, "max_lifetime_min": 60}
+server._limits = lambda: dict(LIM)
+def world(instances=(), credit=100, offer_dph=0.20, fail=()):
+    def fj(*args, timeout=20):
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")):
+            if "instances" in fail: raise RuntimeError("api down")
+            return list(instances)
+        if args[:2] == ("show", "user"):
+            if "user" in fail: raise RuntimeError("api down")
+            return {"credit": credit}
+        if args[:2] == ("search", "offers"): return [{"id": 7, "dph_base": offer_dph, "storage_cost": 0, "gpu_name": "X"}]
+        if args[0] == "create": raise AssertionError("create must not be reached")
+        raise AssertionError(args)
+    server._vastai_json = fj
+    server._OFFER_CACHE.clear()
+NOTE = "limits are set by JungIn in"
+r = (lambda **k: create(offer_id=7, disk_gb=10, **k))
+world(instances=[{"actual_status": "running"}])
+o = r(); check("(b) concurrency guard refuses", o.get("refused") and "max_concurrent" in o["reason"] and NOTE in o["reason"], o)
+world(offer_dph=0.99)
+o = r(); check("(b) max_dph guard refuses", o.get("refused") and "cap" in o["reason"] and NOTE in o["reason"], o)
+world(credit=0.05)
+o = r(); check("(b) runway guard refuses", o.get("refused") and "runway" in o["reason"] and NOTE in o["reason"], o)
+world(fail=("instances",))
+o = r(); check("(c) instances-list API error refuses", o.get("refused") and "API error" in o["reason"], o)
+world(fail=("user",))
+o = r(); check("(c) balance API error refuses", o.get("refused") and "API error" in o["reason"], o)
+for bad in (0, -1, LIM["max_lifetime_min"] + 1):
+    world()  # would reach create (AssertionError) if lifetime check let it through
+    o = r(max_lifetime_minutes=bad)
+    check(f"(d) max_lifetime_minutes={bad} refused", o.get("refused") and "not allowed" in o["reason"] and NOTE in o["reason"], o)
+
+# _limits(): config/env lifetime of 0 / negative / junk never turns the timer off
+server._limits = _real_limits
+saved_cfg = server.CONFIG_PATH
+for bad in (0, -5, "off", False, 1.5):
+    f = os.path.join(d, "cfg.json"); json.dump({"max_lifetime_min": bad}, open(f, "w"))
+    server.CONFIG_PATH = type(saved_cfg)(f)
+    check(f"_limits() rejects config max_lifetime_min={bad!r}", server._limits()["max_lifetime_min"] == server.BUILTIN_MAX_LIFETIME_MIN, server._limits())
+json.dump({"max_lifetime_min": 90}, open(f, "w"))
+check("_limits() keeps a valid config lifetime", server._limits()["max_lifetime_min"] == 90)
+server.CONFIG_PATH = saved_cfg
+for envv in ("0", "-3", "abc"):
+    out = subprocess.run([sys.executable, "-c", "import server; print(server.DEFAULT_MAX_LIFETIME_MIN)"],
+                         capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__)),
+                         env={**os.environ, "VASTAI_MCP_MAX_LIFETIME_MIN": envv}).stdout.strip()
+    check(f"env VASTAI_MCP_MAX_LIFETIME_MIN={envv} falls back to default", out == str(server.BUILTIN_MAX_LIFETIME_MIN), out)
+
+# (e) set_limits is gone as attribute and as registered tool; get_limits stays, read-only wording
+check("(e) set_limits attribute gone", not hasattr(server, "set_limits"))
+try:
+    tools = asyncio.run(server.mcp.get_tools()); names = set(tools if isinstance(tools, dict) else [t.name for t in tools])
+except Exception:
+    names = {t.name for t in asyncio.run(server.mcp.list_tools())}
+check("(e) set_limits not a registered tool, get_limits is", "set_limits" not in names and "get_limits" in names, sorted(names))
+gl = server.get_limits.fn if hasattr(server.get_limits, "fn") else server.get_limits
+check("get_limits doc does not mention set_limits", "set_limits" not in (gl.__doc__ or ""))
+
+# (f) source scan: "force=True" only inside destroy_instance; "set_limits" nowhere
+src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")).read()
+m = re.search(r"def destroy_instance.*?(?=\n@mcp\.tool|\nif __name__)", src, re.S)
+rest = src.replace(m.group(0), "")
+check("(f) no 'force=True' outside destroy_instance", "force=True" not in rest)
+check("(f) no 'set_limits' anywhere in server.py", "set_limits" not in src)
 
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

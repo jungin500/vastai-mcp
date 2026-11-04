@@ -27,7 +27,24 @@ LABEL_PREFIX = os.environ.get("VASTAI_MCP_LABEL_PREFIX", "mcp-")
 MAX_CONCURRENT = int(os.environ.get("VASTAI_MCP_MAX_CONCURRENT", "1"))
 MAX_DPH = float(os.environ.get("VASTAI_MCP_MAX_DPH", "0.50"))
 MIN_RUNWAY_HOURS = float(os.environ.get("VASTAI_MCP_MIN_RUNWAY_HOURS", "1.0"))
-DEFAULT_MAX_LIFETIME_MIN = int(os.environ.get("VASTAI_MCP_MAX_LIFETIME_MIN", "180"))
+BUILTIN_MAX_LIFETIME_MIN = 180
+
+
+def _valid_lifetime(v):
+    """A lifetime cap is valid only as a real int >= 1 (bool excluded). 0 / negative /
+    non-numeric must NEVER disable the self-destruct timer."""
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 1
+
+
+def _env_lifetime():
+    try:
+        v = int(os.environ.get("VASTAI_MCP_MAX_LIFETIME_MIN", str(BUILTIN_MAX_LIFETIME_MIN)))
+    except ValueError:
+        return BUILTIN_MAX_LIFETIME_MIN
+    return v if _valid_lifetime(v) else BUILTIN_MAX_LIFETIME_MIN
+
+
+DEFAULT_MAX_LIFETIME_MIN = _env_lifetime()
 DEFAULT_IMAGE = os.environ.get("VASTAI_MCP_IMAGE", "vastai/base-image:@vastai-automatic-tag")
 SSH_KEY = os.path.expanduser(os.environ.get("VASTAI_MCP_SSH_KEY", "~/.ssh/id_ecdsa"))
 LEDGER = Path(os.environ.get(
@@ -35,7 +52,7 @@ LEDGER = Path(os.environ.get(
     str(Path(__file__).resolve().parent.parent / "state" / "ledger.jsonl"),
 ))
 # Runtime-adjustable limits live here; read on every guarded call so caps can be
-# changed (set_limits / editing the file) WITHOUT restarting the server.
+# changed (JungIn edits the file by hand) WITHOUT restarting the server.
 CONFIG_PATH = Path(os.environ.get(
     "VASTAI_MCP_CONFIG",
     str(Path(__file__).resolve().parent.parent / "state" / "mcp-config.json"),
@@ -128,8 +145,10 @@ def _pct(x):
 
 def _limits():
     """Effective guard limits: config-file overrides > env defaults. Re-read on
-    every guarded call so an operator can change caps at runtime (set_limits, or
-    editing the config file) without restarting the server."""
+    every guarded call so JungIn can change caps by editing the config file, without
+    restarting the server. A max_lifetime_min that is not an int >= 1 (0, negative,
+    string, bool) is invalid and is replaced by the built-in default: it can never
+    turn the self-destruct timer off."""
     lim = {"max_concurrent": MAX_CONCURRENT, "max_dph": MAX_DPH,
            "min_runway_hours": MIN_RUNWAY_HOURS, "max_lifetime_min": DEFAULT_MAX_LIFETIME_MIN}
     try:
@@ -140,7 +159,13 @@ def _limits():
                     lim[k] = ov[k]
     except Exception:
         pass
+    if not _valid_lifetime(lim["max_lifetime_min"]):
+        lim["max_lifetime_min"] = BUILTIN_MAX_LIFETIME_MIN
     return lim
+
+
+def _limits_note():
+    return f"limits are set by JungIn in {CONFIG_PATH}; ask the lead"
 
 
 def _ssh_endpoint(inst):
@@ -514,41 +539,42 @@ def run_remote(instance_id: int, command: str, timeout_seconds: int = 30) -> dic
 @mcp.tool
 def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                     image: str | None = None,
-                    price_per_hour: float | None = None, force: bool = False,
+                    price_per_hour: float | None = None,
                     max_lifetime_minutes: int | None = None) -> dict:
     """Rent a GPU instance from an offer_id (obtained from search_offers).
 
     Price is computed for the ACTUAL disk_gb (GPU + storage), so the guard and the
     returned price_per_hour reflect what you'll really be billed.
 
-    SAFETY GUARDS (tunable via set_limits/env, or pass force=True to override for
-    this one call): labeled "<prefix><label>" (returned as `label`); created with
+    SAFETY GUARDS (no override exists; limits are set by JungIn in the limits file,
+    ask the lead): labeled "<prefix><label>" (returned as `label`); created with
     --cancel-unavail (a failed schedule costs nothing) and --ssh --direct. Refused
     if it would exceed max concurrent instances, the max $/hr per instance, or drop
     projected runway below the minimum.
 
     MONEY SAFETY: a self-destruct timer is baked into onstart so the instance halts
-    itself after max_lifetime_minutes even if this client/server disconnects (pass 0
-    to disable). After this, poll with wait_for_running(). [UNVERIFIED: the kill-PID-1
+    itself after max_lifetime_minutes even if this client/server disconnects. It
+    cannot be disabled: accepted range is 1..max_lifetime_min from the limits file
+    (None = that configured value); anything else is refused. After this, poll with wait_for_running(). [UNVERIFIED: the kill-PID-1
     halt is not yet confirmed on a live instance — do not rely on it as the sole safety]
     """
     lim = _limits()
-    warnings: list = []
     if max_lifetime_minutes is None:
         max_lifetime_minutes = lim["max_lifetime_min"]
+    if not _valid_lifetime(max_lifetime_minutes) or max_lifetime_minutes > lim["max_lifetime_min"]:
+        return {"refused": True, "reason": f"max_lifetime_minutes={max_lifetime_minutes!r} is not allowed: "
+                f"only 1..{lim['max_lifetime_min']} minutes (the timer cannot be disabled). "
+                + _limits_note()}
     # --- concurrency guard ---
     try:
         active = [i for i in _instances_list()
                   if str(i.get("actual_status")).lower() in ("running", "loading", "created")]
     except Exception:
-        if not force:
-            return {"refused": True, "reason": "could not verify running instances (API error)",
-                    "hint": "retry, or pass force=True to skip the check"}
-        active = None
-    if active is not None and len(active) >= lim["max_concurrent"] and not force:
+        return {"refused": True, "reason": "could not verify running instances (API error)",
+                "hint": "retry later; the check cannot be skipped"}
+    if len(active) >= lim["max_concurrent"]:
         return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached "
-                f"({len(active)} active). Raise it: set_limits(max_concurrent={len(active)+1}), "
-                f"or pass force=True for this one call."}
+                f"({len(active)} active). " + _limits_note()}
     # --- price resolution ---
     offer = _OFFER_CACHE.get(int(offer_id))
     if offer is None:
@@ -568,29 +594,20 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
             return {"refused": True, "reason": f"offer {offer_id} not found among rentable offers "
                     "(looked up by id; it may be rented or gone)",
                     "hint": "call search_offers again, or pass price_per_hour=<$/hr> to proceed "
-                            "(caps still apply unless force=True)"}
+                            "(all caps still apply)"}
     # --- max $/hr guard ---
     if dph > lim["max_dph"]:
-        if not force:
-            return {"refused": True, "reason": f"price ${dph}/hr (incl. {disk_gb}GB storage) exceeds the "
-                    f"${lim['max_dph']}/hr cap. Raise it: set_limits(max_dph={dph}), or pass force=True "
-                    f"for this one call."}
-        warnings.append(f"max_dph cap (${lim['max_dph']}/hr) bypassed with force=True: ${dph}/hr")
+        return {"refused": True, "reason": f"price ${dph}/hr (incl. {disk_gb}GB storage) exceeds the "
+                f"${lim['max_dph']}/hr cap. " + _limits_note()}
     # --- runway guard ---
     try:
         credit = float(_vastai_json("show", "user").get("credit") or 0)
     except Exception:
-        if not force:
-            return {"refused": True, "reason": "could not verify balance (API error)",
-                    "hint": "retry, or pass force=True"}
-        credit = None
-    if credit is not None and credit / dph < lim["min_runway_hours"]:
-        if not force:
-            return {"refused": True, "reason": f"projected runway {round(credit / dph, 2)}h is below the "
-                    f"{lim['min_runway_hours']}h minimum. Lower it: set_limits(min_runway_hours=N), "
-                    f"or pass force=True for this one call."}
-        warnings.append(f"min_runway_hours ({lim['min_runway_hours']}h) bypassed with force=True: "
-                        f"projected {round(credit / dph, 2)}h")
+        return {"refused": True, "reason": "could not verify balance (API error)",
+                "hint": "retry later; the check cannot be skipped"}
+    if credit / dph < lim["min_runway_hours"]:
+        return {"refused": True, "reason": f"projected runway {round(credit / dph, 2)}h is below the "
+                f"{lim['min_runway_hours']}h minimum. " + _limits_note()}
     full_label = f"{LABEL_PREFIX}{label}"
     create_args = ["create", "instance", str(offer_id), "--image", image or DEFAULT_IMAGE,
                    "--disk", str(disk_gb), "--ssh", "--direct", "--cancel-unavail", "--label", full_label]
@@ -605,17 +622,13 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     resp.pop("instance_api_key", None)  # SECURITY: strip secret
     iid = resp.get("new_contract") or resp.get("instance_id")
     _ledger("create", instance_id=iid, offer_id=offer_id, gpu=(offer.get("gpu_name") if offer else None),
-            dph_total=dph, label=full_label, max_lifetime_minutes=max_lifetime_minutes, forced=bool(force))
+            dph_total=dph, label=full_label, max_lifetime_minutes=max_lifetime_minutes)
     out = {"created": bool(resp.get("success")), "instance_id": iid, "offer_id": offer_id,
            "gpu": (offer.get("gpu_name") if offer else None), "price_per_hour": dph,
            "gpu_per_hour": round(base, 4), "storage_per_hour": round(storage_hr, 4),
            "label": full_label, "max_lifetime_minutes": max_lifetime_minutes,
-           "auto_destruct": (f"self-halts after {max_lifetime_minutes} min (money safety)"
-                             if max_lifetime_minutes else "disabled"),
-           "forced": bool(force),
+           "auto_destruct": f"self-halts after {max_lifetime_minutes} min (money safety)",
            "next": "poll with wait_for_running(instance_id)"}
-    if warnings:
-        out["warnings"] = warnings
     return out
 
 
@@ -698,34 +711,12 @@ def destroy_instance(instance_id: int, force: bool = False) -> dict:
 @mcp.tool
 def get_limits() -> dict:
     """Show the current effective guard limits (config-file overrides > env > defaults)
-    and where they're stored. Change them at runtime with set_limits()."""
+    and where they're stored. Read-only: the limits file is edited by JungIn by hand
+    (ask the lead); no tool changes it."""
     lim = _limits()
     lim["label_prefix"] = LABEL_PREFIX
     lim["config_file"] = str(CONFIG_PATH)
     return lim
-
-
-@mcp.tool
-def set_limits(max_concurrent: int | None = None, max_dph: float | None = None,
-               min_runway_hours: float | None = None, max_lifetime_min: int | None = None) -> dict:
-    """Adjust the spend guards at RUNTIME — persisted to the config file and applied on
-    the next call, no server restart needed. Operator control: raising a cap is a
-    deliberate spend authorization. Pass only the field(s) you want to change.
-    """
-    try:
-        cur = json.load(open(CONFIG_PATH))
-        if not isinstance(cur, dict):
-            cur = {}
-    except Exception:
-        cur = {}
-    for k, v in (("max_concurrent", max_concurrent), ("max_dph", max_dph),
-                 ("min_runway_hours", min_runway_hours), ("max_lifetime_min", max_lifetime_min)):
-        if v is not None:
-            cur[k] = v
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(cur, f, indent=2)
-    return {"updated": True, "effective": _limits(), "config_file": str(CONFIG_PATH)}
 
 
 if __name__ == "__main__":

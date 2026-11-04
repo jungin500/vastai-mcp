@@ -26,7 +26,7 @@ Design for a local MCP server that wraps the `vastai` CLI into safe, agent-frien
 ### Mutate (through policy guard)
 | Tool | Params | CLI mapping | Guard |
 |---|---|---|---|
-| `create_instance` | `offer_id, image, disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, price_per_hour?, force=False` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (bypassed when `force=True`); ledger `create`; strip `instance_api_key` |
+| `create_instance` | `offer_id, image, disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, price_per_hour?, max_lifetime_minutes?` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (no bypass); ledger `create`; strip `instance_api_key` |
 | `destroy_instance` | `id, force=False` | `destroy instance <id> -y` | label-prefix check only (NOT a ledger lookup); `force=True` overrides; ledger `destroy` |
 | `run_remote` | `id, command` | **`ssh …` (NOT `vastai execute`)** | execute is broken in 1.0.13 |
 
@@ -39,23 +39,22 @@ Design for a local MCP server that wraps the `vastai` CLI into safe, agent-frien
 
 ## Policy guard (config)
 ```
-max_concurrent_instances   # soft cap on simultaneous rentals (overridable via force=True or set_limits)
-max_burn_usd_per_hr        # refuse create that pushes total burn above this (overridable)
-min_runway_hours           # refuse create if credit/burn < this (overridable)
+max_concurrent_instances   # soft cap on simultaneous rentals (no override; JungIn edits the limits file)
+max_burn_usd_per_hr        # refuse create that pushes total burn above this (no override)
+min_runway_hours           # refuse create if credit/burn < this (no override)
 label_prefix               # e.g. "agentfleet-"; every instance must carry it
 deadman_ttl_minutes        # optional auto-destroy per instance
 require_credit_only        # (planned) refuse to run against a card-billable account
 ```
-On every `create`, recompute `budget_status` first and **fail closed** if a limit is exceeded. Every refusal names the exact override path: the `set_limits(...)` call to raise the cap AND/OR `force=True` on the tool call.
+On every `create`, recompute `budget_status` first and **fail closed** if a limit is exceeded. A failed API check (instances list, balance) also refuses. There is no override path; every refusal says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.
 
-## Override model (v1.4)
+## Override model (v1.8: spend-guard overrides removed)
 
-Guards are **soft and overridable** — never a hard block:
-- `create_instance(force=True)` — bypasses `max_concurrent` / `max_dph` / `min_runway` checks for that one call.
+Spend guards are **hard** (JungIn, LNTQ-00017, 2026-11-04). `create_instance` has no `force`; the `set_limits` tool is gone; `max_lifetime_minutes` of 0 or less is refused. Only JungIn edits the limits file.
 - `create_instance(price_per_hour=<float>)` — supply the price explicitly when the offer is not in the session cache.
 - `destroy_instance(force=True)` — destroys an instance whose label does not carry the server prefix (e.g. a manually-created box).
 
-When a guard fires, the error message always names the specific relief valve: which `set_limits(...)` argument to raise, and whether `force=True` applies.
+When a guard fires, the error message says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.
 
 ## Auth model
 Mint a **least-privilege API key** for the server `[D]`:
@@ -92,7 +91,7 @@ The MCP server is **stateless** and reconnects cleanly on restart. Client auto-r
 
 ### 2. Money-safety self-destruct (the independent safety)
 
-`create_instance` now accepts a `max_lifetime_minutes` parameter (default `180`; configurable via env `VASTAI_MCP_MAX_LIFETIME_MIN`; pass `0` to disable). When set, it bakes a **detached timer** into the instance's `onstart` script that, after the TTL elapses, halts the container by killing PID 1. A halted container transitions to `exited`, at which point GPU billing stops — so a disconnected or dead client or server cannot leave GPU billing running indefinitely.
+`create_instance` now accepts a `max_lifetime_minutes` parameter (default `180`; configurable via env `VASTAI_MCP_MAX_LIFETIME_MIN`; accepted range `1..max_lifetime_min` from the limits file; `0`, negative or above the cap is refused, so it cannot be disabled; a limits-file/env value below 1 falls back to 180). It bakes a **detached timer** into the instance's `onstart` script that, after the TTL elapses, halts the container by killing PID 1. A halted container transitions to `exited`, at which point GPU billing stops — so a disconnected or dead client or server cannot leave GPU billing running indefinitely.
 
 > **[UNVERIFIED — pending a live test once a concurrency slot is free]** The PID-1-kill halt mechanism described above has not yet been confirmed in a live paid instance. Treat as designed behavior until validated.
 

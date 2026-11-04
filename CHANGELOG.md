@@ -4,6 +4,15 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.8 — 2026-11-04 — Spend-guard overrides removed (JungIn LNTQ-00017)
+
+- 🔒 `create_instance` loses `force`: the concurrency, max $/hr and runway guards refuse unconditionally; a failed API check (instances list, balance) refuses too. The "bypassed with force=True" warnings and the `forced` result/ledger field are gone.
+- 🔒 `max_lifetime_minutes` accepts only `1..max_lifetime_min`; `0`, negative or above the cap is refused, so the self-destruct timer cannot be disabled. A limits-file or env `max_lifetime_min` below 1 (or non-integer) is invalid and falls back to the built-in 180.
+- 🔒 `set_limits` tool deleted; `get_limits` stays, read-only. Every refusal now says: limits are set by JungIn in the limits file; ask the lead. `destroy_instance(force=)` (unmanaged labels) is unchanged.
+- 🧪 `test_offline.py` covers all of the above.
+
+---
+
 ## Pending — for the next session
 
 Carried-over, not-yet-done items:

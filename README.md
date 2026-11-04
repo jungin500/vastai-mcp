@@ -15,9 +15,9 @@ A local [MCP](https://modelcontextprotocol.io) server that lets an agent (Claude
 | `list_instances` · `instance_details` | status + telemetry |
 | `gpu_telemetry` · `run_remote` | live GPU stats · run a command over SSH |
 | `get_logs` · `destroy_instance` | container logs · tear down (stops billing) |
-| `get_limits` · `set_limits` | view / change guard caps at runtime |
+| `get_limits` | view the guard caps (read-only) |
 
-Guards are **soft**: every refusal names the way through (`set_limits(...)` or `force=True`).
+Guards are **hard**: no override exists (no `force`, no zero lifetime, no `set_limits`). Every refusal says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.
 
 ## Setup
 
@@ -33,7 +33,7 @@ claude mcp add vastai -s user \
 
 Tools then appear as `mcp__vastai__*`. Start with `budget_status` / `search_offers`.
 
-**Config** (env vars, or live via `set_limits`): `VASTAI_MCP_MAX_CONCURRENT`, `MAX_DPH`, `MIN_RUNWAY_HOURS`, `MAX_LIFETIME_MIN`, `LABEL_PREFIX`, `SSH_KEY`.
+**Config** (env vars, or the limits file JungIn edits by hand, re-read on every call): `VASTAI_MCP_MAX_CONCURRENT`, `MAX_DPH`, `MIN_RUNWAY_HOURS`, `MAX_LIFETIME_MIN`, `LABEL_PREFIX`, `SSH_KEY`.
 
 ## Docs
 
