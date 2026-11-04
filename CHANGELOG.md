@@ -10,6 +10,13 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 - 🔒 `max_lifetime_minutes` accepts only `1..max_lifetime_min`; `0`, negative or above the cap is refused, so the self-destruct timer cannot be disabled. A limits-file or env `max_lifetime_min` below 1 (or non-integer) is invalid and falls back to the built-in 180.
 - 🔒 `set_limits` tool deleted; `get_limits` stays, read-only. Every refusal now says: limits are set by JungIn in the limits file; ask the lead. `destroy_instance(force=)` (unmanaged labels) is unchanged.
 - 🧪 `test_offline.py` covers all of the above.
+- 🔒 (review round 1) The concurrency guard counts EVERY instance the API lists, whatever its status (None, scheduling, exited, stopped, offline too).
+- 🔒 `create_instance` holds an exclusive `flock` on `state/.create.lock` from the concurrency check through the create call and ledger write; if it cannot be taken within ~10 s the create is refused. 4 parallel creates with max_concurrent=1 produce exactly 1.
+- 🔒 Limits are validated fail-closed: max_concurrent int 1..4, max_dph >0 and <=5, min_runway_hours 0..1000, max_lifetime_min int 1..1440; bool, NaN, inf rejected. An unparseable config or any invalid config/env value refuses creates naming the key and shows in `get_limits` under `problems`; no silent fallback (this replaces the "invalid lifetime -> 180" fallback noted above). Bad env values no longer crash the import.
+- 🔒 `disk_gb` accepts only an int 1..500.
+- 🔒 `create_instance(price_per_hour=)` removed; an offer whose price the API cannot give, or a computed price that is not finite or not >0, is refused.
+- 🔒 `search_offers` accepts `gpu_name` and `region` only as `[A-Za-z0-9 _.-]{1,40}` (no query smuggling).
+- 🧪 Tests added for all of the above plus an allowed-create test (args, ledger line, result fields).
 
 ---
 

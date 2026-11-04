@@ -26,7 +26,7 @@ Design for a local MCP server that wraps the `vastai` CLI into safe, agent-frien
 ### Mutate (through policy guard)
 | Tool | Params | CLI mapping | Guard |
 |---|---|---|---|
-| `create_instance` | `offer_id, image, disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, price_per_hour?, max_lifetime_minutes?` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (no bypass); ledger `create`; strip `instance_api_key` |
+| `create_instance` | `offer_id, image, disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, max_lifetime_minutes?` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (no bypass); ledger `create`; strip `instance_api_key` |
 | `destroy_instance` | `id, force=False` | `destroy instance <id> -y` | label-prefix check only (NOT a ledger lookup); `force=True` overrides; ledger `destroy` |
 | `run_remote` | `id, command` | **`ssh …` (NOT `vastai execute`)** | execute is broken in 1.0.13 |
 
@@ -50,8 +50,8 @@ On every `create`, recompute `budget_status` first and **fail closed** if a limi
 
 ## Override model (v1.8: spend-guard overrides removed)
 
-Spend guards are **hard** (JungIn, LNTQ-00017, 2026-11-04). `create_instance` has no `force`; the `set_limits` tool is gone; `max_lifetime_minutes` of 0 or less is refused. Only JungIn edits the limits file.
-- `create_instance(price_per_hour=<float>)` — supply the price explicitly when the offer is not in the session cache.
+Spend guards are **hard** (JungIn, LNTQ-00017, 2026-11-04). `create_instance` has no `force`; the `set_limits` tool is gone; `max_lifetime_minutes` outside 1..cap is refused. Only JungIn edits the limits file.
+- `create_instance` takes no price argument: the price comes from the API (search cache or id lookup); if it cannot be determined the create is refused.
 - `destroy_instance(force=True)` — destroys an instance whose label does not carry the server prefix (e.g. a manually-created box).
 
 When a guard fires, the error message says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.

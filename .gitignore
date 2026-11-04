@@ -13,3 +13,4 @@ state/mcp-config.json
 raw-captures/
 e2e/transcript.jsonl
 state/*.log
+state/.create.lock

@@ -3,7 +3,7 @@
 Run: uv run --project mcp-server python mcp-server/test_offline.py
 A fake `ssh` on PATH records whether it could read stdin and sleeps past the timeout.
 """
-import os, stat, subprocess, sys, tempfile, time
+import contextlib, fcntl, os, stat, subprocess, sys, tempfile, time
 
 d = tempfile.mkdtemp()
 probe = os.path.join(d, "stdin_seen")
@@ -19,6 +19,10 @@ os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
 _real_limits = server._limits
+# never touch the real state/ files
+server.LEDGER = type(server.LEDGER)(os.path.join(d, "ledger.jsonl"))
+server.LOCK_PATH = type(server.LOCK_PATH)(os.path.join(d, "state", ".create.lock"))
+server.CONFIG_PATH = type(server.CONFIG_PATH)(os.path.join(d, "absent-config.json"))
 
 fails = 0
 def check(name, ok, info=""):
@@ -119,21 +123,50 @@ for bad in (0, -1, LIM["max_lifetime_min"] + 1):
     o = r(max_lifetime_minutes=bad)
     check(f"(d) max_lifetime_minutes={bad} refused", o.get("refused") and "not allowed" in o["reason"] and NOTE in o["reason"], o)
 
-# _limits(): config/env lifetime of 0 / negative / junk never turns the timer off
+# _limits(): fail-closed validation. Invalid values are reported, never replaced by another number.
 server._limits = _real_limits
 saved_cfg = server.CONFIG_PATH
-for bad in (0, -5, "off", False, 1.5):
-    f = os.path.join(d, "cfg.json"); json.dump({"max_lifetime_min": bad}, open(f, "w"))
+f = os.path.join(d, "cfg.json")
+def cfg(content):
+    open(f, "w").write(content if isinstance(content, str) else json.dumps(content))
     server.CONFIG_PATH = type(saved_cfg)(f)
-    check(f"_limits() rejects config max_lifetime_min={bad!r}", server._limits()["max_lifetime_min"] == server.BUILTIN_MAX_LIFETIME_MIN, server._limits())
-json.dump({"max_lifetime_min": 90}, open(f, "w"))
-check("_limits() keeps a valid config lifetime", server._limits()["max_lifetime_min"] == 90)
+bads = [("max_lifetime_min", v) for v in (0, -5, "off", False, True, 1.5, 1441)] + \
+       [("max_concurrent", v) for v in (0, 5, True, "1", 1.0)] + \
+       [("max_dph", v) for v in (0, -1, 5.01, True, "0.4", float("nan"), float("inf"))] + \
+       [("min_runway_hours", v) for v in (-1, 1000.5, True, float("nan"), float("inf"), None)]
+for k, v in bads:
+    cfg({k: v})
+    L = server._limits()
+    check(f"_limits() flags config {k}={v!r}", k in L["problems"] and L[k] is None, L)
+cfg({"max_lifetime_min": 90, "max_dph": 0.4, "max_concurrent": 2, "min_runway_hours": 0})
+L = server._limits()
+check("_limits() accepts valid config", not L["problems"] and L["max_lifetime_min"] == 90 and L["min_runway_hours"] == 0, L)
+cfg("{not json")
+L = server._limits()
+check("_limits() flags unparseable config", "config" in L["problems"], L)
+cfg([1, 2])
+check("_limits() flags non-object config", "config" in server._limits()["problems"])
+server.CONFIG_PATH = type(saved_cfg)(os.path.join(d, "absent.json"))
+check("_limits() absent config file is fine", not server._limits()["problems"])
+# create refuses on invalid limits, naming the key, before any API call
+world()
+cfg({"max_dph": float("nan")})
+o = r(); check("create refuses on invalid config limit, names key", o.get("refused") and "max_dph" in o["reason"] and NOTE in o["reason"], o)
+cfg("{broken")
+o = r(); check("create refuses on unparseable config", o.get("refused") and "config" in o["reason"], o)
 server.CONFIG_PATH = saved_cfg
-for envv in ("0", "-3", "abc"):
-    out = subprocess.run([sys.executable, "-c", "import server; print(server.DEFAULT_MAX_LIFETIME_MIN)"],
+gl = server.get_limits.fn if hasattr(server.get_limits, "fn") else server.get_limits
+server.CONFIG_PATH = type(saved_cfg)(f)
+check("get_limits shows problems", "config" in gl()["problems"])
+server.CONFIG_PATH = saved_cfg
+# env parsing never crashes the import; bad env leaves the key invalid
+for name, key, envv in (("VASTAI_MCP_MAX_LIFETIME_MIN", "max_lifetime_min", "0"), ("VASTAI_MCP_MAX_LIFETIME_MIN", "max_lifetime_min", "abc"),
+                        ("VASTAI_MCP_MAX_DPH", "max_dph", "abc"), ("VASTAI_MCP_MAX_DPH", "max_dph", "nan"),
+                        ("VASTAI_MCP_MAX_CONCURRENT", "max_concurrent", "x"), ("VASTAI_MCP_MIN_RUNWAY_HOURS", "min_runway_hours", "inf")):
+    out = subprocess.run([sys.executable, "-c", "import server, json; server.CONFIG_PATH=server.Path('/nonexistent/x.json'); print(json.dumps(server._limits()['problems']))"],
                          capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__)),
-                         env={**os.environ, "VASTAI_MCP_MAX_LIFETIME_MIN": envv}).stdout.strip()
-    check(f"env VASTAI_MCP_MAX_LIFETIME_MIN={envv} falls back to default", out == str(server.BUILTIN_MAX_LIFETIME_MIN), out)
+                         env={**os.environ, name: envv})
+    check(f"env {name}={envv} imports and marks {key} invalid", out.returncode == 0 and key in out.stdout, out.stdout + out.stderr[-200:])
 
 # (e) set_limits is gone as attribute and as registered tool; get_limits stays, read-only wording
 check("(e) set_limits attribute gone", not hasattr(server, "set_limits"))
@@ -142,7 +175,6 @@ try:
 except Exception:
     names = {t.name for t in asyncio.run(server.mcp.list_tools())}
 check("(e) set_limits not a registered tool, get_limits is", "set_limits" not in names and "get_limits" in names, sorted(names))
-gl = server.get_limits.fn if hasattr(server.get_limits, "fn") else server.get_limits
 check("get_limits doc does not mention set_limits", "set_limits" not in (gl.__doc__ or ""))
 
 # (f) source scan: "force=True" only inside destroy_instance; "set_limits" nowhere
@@ -151,6 +183,82 @@ m = re.search(r"def destroy_instance.*?(?=\n@mcp\.tool|\nif __name__)", src, re.
 rest = src.replace(m.group(0), "")
 check("(f) no 'force=True' outside destroy_instance", "force=True" not in rest)
 check("(f) no 'set_limits' anywhere in server.py", "set_limits" not in src)
+
+
+# ---- review round 1: counting, lock, disk, price, query, allowed create ----
+import threading
+server._limits = lambda: dict(LIM)
+for st in (None, "scheduling", "exited", "stopped", "offline", "loading", "created", "running"):
+    world(instances=[{"id": 1, "actual_status": st}])
+    o = r(); check(f"(1) listed instance with status {st!r} counts", o.get("refused") and "max_concurrent" in o["reason"], o)
+# (2) race: 4 threads, max_concurrent=1, list reflects created instances
+def race(use_lock):
+    created = []
+    def fj(*args, timeout=20):
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [{"id": c, "actual_status": None} for c in list(created)]
+        if args[:2] == ("show", "user"): return {"credit": 100}
+        if args[0] == "create":
+            time.sleep(0.3); created.append(len(created) + 1000); return {"success": True, "new_contract": created[-1]}
+        raise AssertionError(args)
+    server._vastai_json = fj; server._OFFER_CACHE.clear()
+    server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}
+    res = []
+    ths = [threading.Thread(target=lambda: res.append(create(offer_id=7, disk_gb=10))) for _ in range(4)]
+    [t.start() for t in ths]; [t.join() for t in ths]
+    return len(created), res
+if True:
+    n, res = race(True)
+    check("(2) 4 parallel creates, max_concurrent=1 -> exactly 1 create", n == 1 and sum(1 for x in res if x.get("created")) == 1, (n, res))
+    real_lock = server._create_lock
+    server._create_lock = lambda: contextlib.nullcontext(True)
+    n2, _ = race(False)
+    server._create_lock = real_lock
+    check("(2) proof: without the lock the race overshoots", n2 > 1, n2)
+# lock cannot be taken -> refuse
+server.LOCK_TIMEOUT_S = 0.3
+server.LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+fd = os.open(str(server.LOCK_PATH), os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX)
+world(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}
+o = r(); check("(2) lock not takeable -> refused", o.get("refused") and "lock" in o["reason"], o)
+os.close(fd); server.LOCK_TIMEOUT_S = 10.0
+# (4) disk_gb
+for bad in (0, -1, 501, True, 10.5, "10"):
+    world(); o = create(offer_id=7, disk_gb=bad)
+    check(f"(4) disk_gb={bad!r} refused before any API call", o.get("refused") and "disk_gb" in o["reason"], o)
+# (5) price from API only
+check("(5) price_per_hour parameter removed", "price_per_hour" not in inspect.signature(create).parameters)
+world(); server._vastai_json = lambda *a, timeout=20: [] if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {"credit": 100}
+o = create(offer_id=555, disk_gb=10); check("(5) price unknown -> refused", o.get("refused") and "price" in o["reason"], o)
+for badoffer in ({"id": 7, "dph_base": float("nan")}, {"id": 7, "dph_base": 0, "dph_total": 0}, {"id": 7, "dph_base": "x"}, {"id": 7, "dph_base": float("inf")}):
+    world(); server._OFFER_CACHE[7] = badoffer
+    o = r(); check(f"(5) bad computed price {badoffer} refused", o.get("refused") and "price" in o["reason"].lower(), o)
+# (6) search_offers query injection
+sf = server.search_offers.fn if hasattr(server.search_offers, "fn") else server.search_offers
+def boom(*a, **k): raise AssertionError("API reached")
+server._vastai_json = boom
+for kw in ({"gpu_name": "RTX_4090 type=bid"}, {"gpu_name": "a=b"}, {"region": "KR dph>0"}, {"region": ""}, {"gpu_name": "x" * 41}, {"region": "KR;ls"}):
+    o = sf(**kw); check(f"(6) search_offers {kw} refused", o.get("refused") is True, o)
+seen = {}
+server._vastai_json = lambda *a, timeout=20: seen.update(q=a[2]) or []
+sf(gpu_name="RTX_4090", region="KR"); check("(6) valid gpu_name/region pass", "gpu_name=RTX_4090" in seen["q"] and "geolocation=KR" in seen["q"], seen)
+# (7) allowed create
+cargs = []
+def fj7(*args, timeout=20):
+    if args[:2] in (("show", "instances-v1"), ("show", "instances")): return []
+    if args[:2] == ("show", "user"): return {"credit": 100}
+    if args[0] == "create": cargs.append(args); return {"success": True, "new_contract": 4242, "instance_api_key": "SECRET"}
+    raise AssertionError(args)
+server._vastai_json = fj7; server._OFFER_CACHE.clear()
+server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
+open(server.LEDGER, "w").close()
+o = create(offer_id=7, disk_gb=10, label="t1", max_lifetime_minutes=30)
+a = list(cargs[0]) if cargs else []
+check("(7) allowed create succeeds with result fields", o.get("created") is True and o["instance_id"] == 4242 and o["price_per_hour"] == 0.3 and o["label"] == "mcp-t1"
+      and o["max_lifetime_minutes"] == 30 and o["gpu"] == "RTX 3090" and "instance_api_key" not in o, o)
+oc = a[a.index("--onstart-cmd") + 1] if "--onstart-cmd" in a else ""
+check("(7) create args: --cancel-unavail --ssh --direct, timer in onstart", all(x in a for x in ("--cancel-unavail", "--ssh", "--direct")) and "sleep 1800" in oc and "kill -9 1" in oc, a)
+led = [json.loads(l) for l in open(server.LEDGER)]
+check("(7) ledger line written", len(led) == 1 and led[0]["event"] == "create" and led[0]["instance_id"] == 4242 and led[0]["max_lifetime_minutes"] == 30, led)
 
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

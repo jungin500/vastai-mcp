@@ -14,8 +14,12 @@ this server created. Tune via env vars (see below).
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import math
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -24,27 +28,53 @@ from fastmcp import FastMCP
 
 # ---- config (override via environment) ----
 LABEL_PREFIX = os.environ.get("VASTAI_MCP_LABEL_PREFIX", "mcp-")
-MAX_CONCURRENT = int(os.environ.get("VASTAI_MCP_MAX_CONCURRENT", "1"))
-MAX_DPH = float(os.environ.get("VASTAI_MCP_MAX_DPH", "0.50"))
-MIN_RUNWAY_HOURS = float(os.environ.get("VASTAI_MCP_MIN_RUNWAY_HOURS", "1.0"))
 BUILTIN_MAX_LIFETIME_MIN = 180
 
 
-def _valid_lifetime(v):
-    """A lifetime cap is valid only as a real int >= 1 (bool excluded). 0 / negative /
-    non-numeric must NEVER disable the self-destruct timer."""
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 1
-
-
-def _env_lifetime():
+def _env_num(name, default, cast):
+    """Parse one env limit. Never raises: an unparseable value becomes None plus a problem
+    note, so the key is INVALID and creates are refused (no silent fallback to a number)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default, None
     try:
-        v = int(os.environ.get("VASTAI_MCP_MAX_LIFETIME_MIN", str(BUILTIN_MAX_LIFETIME_MIN)))
-    except ValueError:
-        return BUILTIN_MAX_LIFETIME_MIN
-    return v if _valid_lifetime(v) else BUILTIN_MAX_LIFETIME_MIN
+        return cast(raw), None
+    except (ValueError, TypeError, OverflowError):
+        return None, f"{name}={raw!r} is not a number"
 
 
-DEFAULT_MAX_LIFETIME_MIN = _env_lifetime()
+ENV_PROBLEMS: dict = {}
+MAX_CONCURRENT, _p = _env_num("VASTAI_MCP_MAX_CONCURRENT", 1, int)
+if _p: ENV_PROBLEMS["max_concurrent"] = _p
+MAX_DPH, _p = _env_num("VASTAI_MCP_MAX_DPH", 0.50, float)
+if _p: ENV_PROBLEMS["max_dph"] = _p
+MIN_RUNWAY_HOURS, _p = _env_num("VASTAI_MCP_MIN_RUNWAY_HOURS", 1.0, float)
+if _p: ENV_PROBLEMS["min_runway_hours"] = _p
+DEFAULT_MAX_LIFETIME_MIN, _p = _env_num("VASTAI_MCP_MAX_LIFETIME_MIN", BUILTIN_MAX_LIFETIME_MIN, int)
+if _p: ENV_PROBLEMS["max_lifetime_min"] = _p
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _valid_lifetime(v):
+    """A lifetime is valid only as a real int in 1..1440 (bool excluded). 0 / negative /
+    non-numeric must NEVER disable the self-destruct timer."""
+    return _is_int(v) and 1 <= v <= 1440
+
+
+# key -> (validator, human description of the accepted range)
+LIMIT_SPECS = {
+    "max_concurrent": (lambda v: _is_int(v) and 1 <= v <= 4, "an integer 1..4"),
+    "max_dph": (lambda v: _is_num(v) and 0 < v <= 5, "a finite number >0 and <=5"),
+    "min_runway_hours": (lambda v: _is_num(v) and 0 <= v <= 1000, "a finite number 0..1000"),
+    "max_lifetime_min": (_valid_lifetime, "an integer 1..1440"),
+}
 DEFAULT_IMAGE = os.environ.get("VASTAI_MCP_IMAGE", "vastai/base-image:@vastai-automatic-tag")
 SSH_KEY = os.path.expanduser(os.environ.get("VASTAI_MCP_SSH_KEY", "~/.ssh/id_ecdsa"))
 LEDGER = Path(os.environ.get(
@@ -57,6 +87,15 @@ CONFIG_PATH = Path(os.environ.get(
     "VASTAI_MCP_CONFIG",
     str(Path(__file__).resolve().parent.parent / "state" / "mcp-config.json"),
 ))
+
+# Exclusive lock held from the concurrency check through the create call and ledger write,
+# so parallel creates (in one server or across the Master's and LimeNet's processes) cannot
+# all pass the concurrency check.
+LOCK_PATH = Path(os.environ.get(
+    "VASTAI_MCP_LOCK",
+    str(Path(__file__).resolve().parent.parent / "state" / ".create.lock"),
+))
+LOCK_TIMEOUT_S = 10.0
 
 mcp = FastMCP("vastai")
 
@@ -144,24 +183,73 @@ def _pct(x):
 
 
 def _limits():
-    """Effective guard limits: config-file overrides > env defaults. Re-read on
+    """Effective guard limits: config-file values > env values > defaults. Re-read on
     every guarded call so JungIn can change caps by editing the config file, without
-    restarting the server. A max_lifetime_min that is not an int >= 1 (0, negative,
-    string, bool) is invalid and is replaced by the built-in default: it can never
-    turn the self-destruct timer off."""
+    restarting the server. FAIL-CLOSED: every limit must be a real number in range; an
+    unparseable config file or an invalid value (config or env) is reported under
+    "problems" and that key is None. Nothing falls back to a different number."""
     lim = {"max_concurrent": MAX_CONCURRENT, "max_dph": MAX_DPH,
            "min_runway_hours": MIN_RUNWAY_HOURS, "max_lifetime_min": DEFAULT_MAX_LIFETIME_MIN}
+    problems = dict(ENV_PROBLEMS)
     try:
-        ov = json.load(open(CONFIG_PATH))
-        if isinstance(ov, dict):
+        with open(CONFIG_PATH) as fh:
+            ov = json.load(fh)
+        if not isinstance(ov, dict):
+            problems["config"] = f"{CONFIG_PATH} is not a JSON object"
+        else:
             for k in lim:
-                if ov.get(k) is not None:
+                if k in ov:
                     lim[k] = ov[k]
-    except Exception:
+    except FileNotFoundError:
         pass
-    if not _valid_lifetime(lim["max_lifetime_min"]):
-        lim["max_lifetime_min"] = BUILTIN_MAX_LIFETIME_MIN
+    except Exception as e:
+        problems["config"] = f"{CONFIG_PATH} cannot be read/parsed: {type(e).__name__}"
+    for k, (ok, desc) in LIMIT_SPECS.items():
+        if not ok(lim[k]):
+            problems.setdefault(k, f"{k}={lim[k]!r} is invalid (need {desc})")
+            lim[k] = None
+    lim["problems"] = problems
     return lim
+
+
+def _limit_problems(lim):
+    """Problems of a limits dict, re-validated here so nothing unvalidated reaches a guard."""
+    problems = dict(lim.get("problems") or {})
+    for k, (ok, desc) in LIMIT_SPECS.items():
+        if not ok(lim.get(k)):
+            problems.setdefault(k, f"{k}={lim.get(k)!r} is invalid (need {desc})")
+    return problems
+
+
+@contextlib.contextmanager
+def _create_lock():
+    """Exclusive flock on LOCK_PATH; yields True if taken within LOCK_TIMEOUT_S, else False."""
+    fd = None
+    try:
+        LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(LOCK_PATH), os.O_RDWR | os.O_CREAT, 0o644)
+        deadline = time.time() + LOCK_TIMEOUT_S
+        got = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.05)
+    except OSError:
+        got = False
+    try:
+        yield got
+    finally:
+        if fd is not None:
+            try:
+                if got:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def _limits_note():
@@ -303,6 +391,9 @@ def _lookup_offer(offer_id, disk_gb):
     return None
 
 
+_SAFE_QUERY = re.compile(r"[A-Za-z0-9 _.-]{1,40}")
+
+
 # ---- tools: read-only ----
 @mcp.tool
 def budget_status() -> dict:
@@ -355,6 +446,10 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
     storage_per_hour), gpu_per_hour, storage_per_hour, reliability, region,
     direct_port_count, cuda_version.
     """
+    for nm, val in (("gpu_name", gpu_name), ("region", region)):
+        if val is not None and not (isinstance(val, str) and _SAFE_QUERY.fullmatch(val)):
+            return {"refused": True, "reason": f"{nm}={val!r} is not allowed: only letters, digits, "
+                    "space, '_', '.', '-' (1-40 chars)"}
     q = [f"num_gpus={num_gpus}", "rentable=true", f"verified={'true' if verified else 'any'}",
          f"reliability>{min_reliability}", "direct_port_count>=1"]
     if datacenter:
@@ -539,7 +634,6 @@ def run_remote(instance_id: int, command: str, timeout_seconds: int = 30) -> dic
 @mcp.tool
 def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                     image: str | None = None,
-                    price_per_hour: float | None = None,
                     max_lifetime_minutes: int | None = None) -> dict:
     """Rent a GPU instance from an offer_id (obtained from search_offers).
 
@@ -555,81 +649,92 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     MONEY SAFETY: a self-destruct timer is baked into onstart so the instance halts
     itself after max_lifetime_minutes even if this client/server disconnects. It
     cannot be disabled: accepted range is 1..max_lifetime_min from the limits file
-    (None = that configured value); anything else is refused. After this, poll with wait_for_running(). [UNVERIFIED: the kill-PID-1
+    (None = that configured value); anything else is refused. disk_gb must be an int 1..500.
+    The price must come from the API (search cache or id lookup); the caller cannot state it.
+    Every instance the API lists counts toward max_concurrent. A create lock serialises
+    the check-and-create so parallel calls cannot overshoot the cap. Invalid limits refuse. After this, poll with wait_for_running(). [UNVERIFIED: the kill-PID-1
     halt is not yet confirmed on a live instance — do not rely on it as the sole safety]
     """
     lim = _limits()
+    bad = _limit_problems(lim)
+    if bad:
+        return {"refused": True, "reason": "invalid limits, refusing: " + "; ".join(
+            f"{k}: {v}" for k, v in sorted(bad.items())) + ". " + _limits_note()}
     if max_lifetime_minutes is None:
         max_lifetime_minutes = lim["max_lifetime_min"]
     if not _valid_lifetime(max_lifetime_minutes) or max_lifetime_minutes > lim["max_lifetime_min"]:
         return {"refused": True, "reason": f"max_lifetime_minutes={max_lifetime_minutes!r} is not allowed: "
                 f"only 1..{lim['max_lifetime_min']} minutes (the timer cannot be disabled). "
                 + _limits_note()}
-    # --- concurrency guard ---
-    try:
-        active = [i for i in _instances_list()
-                  if str(i.get("actual_status")).lower() in ("running", "loading", "created")]
-    except Exception:
-        return {"refused": True, "reason": "could not verify running instances (API error)",
-                "hint": "retry later; the check cannot be skipped"}
-    if len(active) >= lim["max_concurrent"]:
-        return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached "
-                f"({len(active)} active). " + _limits_note()}
-    # --- price resolution ---
+    if not _is_int(disk_gb) or not 1 <= disk_gb <= 500:
+        return {"refused": True, "reason": f"disk_gb={disk_gb!r} is not allowed: only an integer 1..500"}
+    if not _is_int(offer_id):
+        return {"refused": True, "reason": f"offer_id={offer_id!r} is not an integer"}
+    # --- price resolution (from the API only; the caller cannot state a price) ---
     offer = _OFFER_CACHE.get(int(offer_id))
     if offer is None:
-        # Offer found outside this session (CLI / another agent): look it up by id
-        # rather than refusing (2026-10-30 "price not known" trap).
+        # Offer found outside this session (CLI / another agent): look it up by id.
         offer = _lookup_offer(offer_id, disk_gb)
-    base = float(offer.get("dph_base") or 0) if offer else 0.0
-    storage_cost = float(offer.get("storage_cost") or 0) if offer else 0.0  # $/GB/month
-    storage_hr = storage_cost * disk_gb / 730.0
-    dph = round(base + storage_hr, 4) if base else (float(offer.get("dph_total") or 0) if offer else 0.0)
-    if offer is None or dph <= 0:
-        if price_per_hour is not None:
-            dph = float(price_per_hour)
-            base = dph
-            storage_hr = 0.0
-        else:
-            return {"refused": True, "reason": f"offer {offer_id} not found among rentable offers "
-                    "(looked up by id; it may be rented or gone)",
-                    "hint": "call search_offers again, or pass price_per_hour=<$/hr> to proceed "
-                            "(all caps still apply)"}
+    if offer is None:
+        return {"refused": True, "reason": f"offer {offer_id} not found among rentable offers "
+                "(looked up by id; it may be rented or gone), so its price cannot be determined",
+                "hint": "call search_offers again"}
+    try:
+        base = float(offer.get("dph_base") or 0)
+        storage_hr = float(offer.get("storage_cost") or 0) * disk_gb / 730.0
+        dph = round(base + storage_hr, 4) if base else float(offer.get("dph_total") or 0)
+    except (TypeError, ValueError):
+        dph = float("nan")
+    if not math.isfinite(dph) or dph <= 0:
+        return {"refused": True, "reason": f"price of offer {offer_id} could not be determined from the API "
+                "(missing, not finite or not above 0)", "hint": "call search_offers again"}
     # --- max $/hr guard ---
     if dph > lim["max_dph"]:
         return {"refused": True, "reason": f"price ${dph}/hr (incl. {disk_gb}GB storage) exceeds the "
                 f"${lim['max_dph']}/hr cap. " + _limits_note()}
-    # --- runway guard ---
-    try:
-        credit = float(_vastai_json("show", "user").get("credit") or 0)
-    except Exception:
-        return {"refused": True, "reason": "could not verify balance (API error)",
-                "hint": "retry later; the check cannot be skipped"}
-    if credit / dph < lim["min_runway_hours"]:
-        return {"refused": True, "reason": f"projected runway {round(credit / dph, 2)}h is below the "
-                f"{lim['min_runway_hours']}h minimum. " + _limits_note()}
     full_label = f"{LABEL_PREFIX}{label}"
-    create_args = ["create", "instance", str(offer_id), "--image", image or DEFAULT_IMAGE,
-                   "--disk", str(disk_gb), "--ssh", "--direct", "--cancel-unavail", "--label", full_label]
-    onstart = _build_onstart(max_lifetime_minutes)
-    if onstart:
-        create_args += ["--onstart-cmd", onstart]
-    try:
-        resp = _vastai_json(*create_args)
-    except Exception as e:
-        return {"created": False, "error": f"create failed: {e}",
-                "hint": "retry; check vastai auth / offer availability"}
-    resp.pop("instance_api_key", None)  # SECURITY: strip secret
-    iid = resp.get("new_contract") or resp.get("instance_id")
-    _ledger("create", instance_id=iid, offer_id=offer_id, gpu=(offer.get("gpu_name") if offer else None),
-            dph_total=dph, label=full_label, max_lifetime_minutes=max_lifetime_minutes)
-    out = {"created": bool(resp.get("success")), "instance_id": iid, "offer_id": offer_id,
-           "gpu": (offer.get("gpu_name") if offer else None), "price_per_hour": dph,
-           "gpu_per_hour": round(base, 4), "storage_per_hour": round(storage_hr, 4),
-           "label": full_label, "max_lifetime_minutes": max_lifetime_minutes,
-           "auto_destruct": f"self-halts after {max_lifetime_minutes} min (money safety)",
-           "next": "poll with wait_for_running(instance_id)"}
-    return out
+    with _create_lock() as got:
+        if not got:
+            return {"refused": True, "reason": f"another create is in progress (create lock not taken "
+                    f"within {LOCK_TIMEOUT_S:g}s); nothing was created", "hint": "retry later"}
+        # --- concurrency guard: EVERY listed instance counts, whatever its status ---
+        try:
+            active = _instances_list()
+        except Exception:
+            return {"refused": True, "reason": "could not verify running instances (API error)",
+                    "hint": "retry later; the check cannot be skipped"}
+        if len(active) >= lim["max_concurrent"]:
+            return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached "
+                    f"({len(active)} instances listed, any status). " + _limits_note()}
+        # --- runway guard ---
+        try:
+            credit = float(_vastai_json("show", "user").get("credit") or 0)
+        except Exception:
+            return {"refused": True, "reason": "could not verify balance (API error)",
+                    "hint": "retry later; the check cannot be skipped"}
+        if not math.isfinite(credit) or credit / dph < lim["min_runway_hours"]:
+            return {"refused": True, "reason": f"projected runway {round(credit / dph, 2) if math.isfinite(credit) else credit}h is below the "
+                    f"{lim['min_runway_hours']}h minimum. " + _limits_note()}
+        create_args = ["create", "instance", str(offer_id), "--image", image or DEFAULT_IMAGE,
+                       "--disk", str(disk_gb), "--ssh", "--direct", "--cancel-unavail", "--label", full_label]
+        onstart = _build_onstart(max_lifetime_minutes)
+        if onstart:
+            create_args += ["--onstart-cmd", onstart]
+        try:
+            resp = _vastai_json(*create_args)
+        except Exception as e:
+            return {"created": False, "error": f"create failed: {e}",
+                    "hint": "retry; check vastai auth / offer availability"}
+        resp.pop("instance_api_key", None)  # SECURITY: strip secret
+        iid = resp.get("new_contract") or resp.get("instance_id")
+        _ledger("create", instance_id=iid, offer_id=offer_id, gpu=offer.get("gpu_name"),
+                dph_total=dph, label=full_label, max_lifetime_minutes=max_lifetime_minutes)
+    return {"created": bool(resp.get("success")), "instance_id": iid, "offer_id": offer_id,
+            "gpu": offer.get("gpu_name"), "price_per_hour": dph,
+            "gpu_per_hour": round(base, 4), "storage_per_hour": round(storage_hr, 4),
+            "label": full_label, "max_lifetime_minutes": max_lifetime_minutes,
+            "auto_destruct": f"self-halts after {max_lifetime_minutes} min (money safety)",
+            "next": "poll with wait_for_running(instance_id)"}
 
 
 @mcp.tool
