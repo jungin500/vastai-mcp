@@ -122,17 +122,20 @@ def _run(args, timeout=20):
         return subprocess.CompletedProcess(args, 125, "", f"could not run vastai: {e}")
 
 
-def _vastai_json(*args, timeout=20):
+def _vastai_json(*args, timeout=20, retries=2):
+    # `retries` = total attempts. Read-only calls keep 2; NON-idempotent calls (create
+    # instance) MUST pass retries=1: a timeout can follow a server-side success and a
+    # retry would rent a second instance.
     # Retry transient CLI/network failures: 2 attempts, 1.5s apart. _run never raises
     # (timeouts become a non-zero result), so worst case stays under the MCP client's
     # ~60s tool-timeout. Raises RuntimeError on persistent failure — tool callers are
     # wrapped, so it surfaces as a tool error, never an MCP disconnect.
     proc = None
-    for attempt in range(2):
+    for attempt in range(retries):
         proc = _run([*args, "--raw"], timeout=timeout)
         if proc.returncode == 0:
             break
-        if attempt < 1:
+        if attempt < retries - 1:
             time.sleep(1.5)
             continue
         raise RuntimeError(f"`vastai {' '.join(args)}` failed: {(proc.stderr or proc.stdout).strip()[:400]}")
@@ -391,7 +394,7 @@ def _lookup_offer(offer_id, disk_gb):
     return None
 
 
-_SAFE_QUERY = re.compile(r"[A-Za-z0-9 _.-]{1,40}")
+_SAFE_QUERY = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 
 
 # ---- tools: read-only ----
@@ -446,10 +449,12 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
     storage_per_hour), gpu_per_hour, storage_per_hour, reliability, region,
     direct_port_count, cuda_version.
     """
+    gpu_name = gpu_name or None  # "" = no filter
+    region = region or None
     for nm, val in (("gpu_name", gpu_name), ("region", region)):
         if val is not None and not (isinstance(val, str) and _SAFE_QUERY.fullmatch(val)):
             return {"refused": True, "reason": f"{nm}={val!r} is not allowed: only letters, digits, "
-                    "space, '_', '.', '-' (1-40 chars)"}
+                    "'_', '.', '-' (1-40 chars; use underscores for spaces)"}
     q = [f"num_gpus={num_gpus}", "rentable=true", f"verified={'true' if verified else 'any'}",
          f"reliability>{min_reliability}", "direct_port_count>=1"]
     if datacenter:
@@ -720,11 +725,22 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         onstart = _build_onstart(max_lifetime_minutes)
         if onstart:
             create_args += ["--onstart-cmd", onstart]
+        before_ids = {str(i.get("id")) for i in active}
         try:
-            resp = _vastai_json(*create_args)
+            resp = _vastai_json(*create_args, retries=1)  # never retry a create (double-rent risk)
         except Exception as e:
-            return {"created": False, "error": f"create failed: {e}",
-                    "hint": "retry; check vastai auth / offer availability"}
+            # Outcome unknown (a timeout can follow a server-side success). We still hold the
+            # create lock, so any instance with our label that was not listed before is ours.
+            try:
+                found = [i for i in _instances_list()
+                         if str(i.get("label") or "") == full_label and str(i.get("id")) not in before_ids]
+            except Exception:
+                found = None
+            if not found:
+                return {"created": False, "error": f"create outcome unknown ({e}); "
+                        + ("no instance with this label found" if found is not None else "instance list failed"),
+                        "hint": "create outcome unknown; check list_instances before retrying"}
+            resp = {"success": True, "new_contract": found[0].get("id"), "recovered_by_label": True}
         resp.pop("instance_api_key", None)  # SECURITY: strip secret
         iid = resp.get("new_contract") or resp.get("instance_id")
         _ledger("create", instance_id=iid, offer_id=offer_id, gpu=offer.get("gpu_name"),

@@ -19,6 +19,8 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 - 🧪 Tests added for all of the above plus an allowed-create test (args, ledger line, result fields).
 
 ---
+- 🔒 (review round 1, verifier) `create instance` runs exactly once: `_vastai_json(retries=1)`. A timeout/failure after a possible server-side success no longer retries (double-rent risk, and the retry held the lock past its 10 s wait). On failure the server lists instances (still under the create lock) and looks for a NEW one with this call's label: found -> returned as created and written to the ledger; not found or list fails -> refused "create outcome unknown; check list_instances before retrying". `destroy` keeps its single `_run` call (never retried, already idempotent-safe); `show`/`search` keep the 2-attempt retry.
+- 🔒 `search_offers` gpu_name/region class no longer allows a space (`^[A-Za-z0-9_.-]{1,40}$`; docstring: use underscores), closing "RTX 3090 verified any" query smuggling. Empty `gpu_name=""`/`region=""` = no filter again.
 
 ## Pending — for the next session
 

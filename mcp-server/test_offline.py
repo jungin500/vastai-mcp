@@ -18,6 +18,7 @@ os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
 os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
+_orig_vastai_json = server._vastai_json
 _real_limits = server._limits
 # never touch the real state/ files
 server.LEDGER = type(server.LEDGER)(os.path.join(d, "ledger.jsonl"))
@@ -59,7 +60,7 @@ check("_run uses stdin=DEVNULL", seen_kw.get("stdin") is subprocess.DEVNULL)
 
 # 4. create_instance looks an uncached offer up by id instead of refusing; cap still applies
 calls = []
-def fake_json(*args, timeout=20):
+def fake_json(*args, timeout=20, **_kw):
     calls.append(args)
     if args[:2] == ("show", "instances-v1"): return []
     if args[:2] == ("search", "offers"): return [{"id": 123, "dph_base": 0.44, "storage_cost": 1.0, "gpu_name": "RTX 3090"}]
@@ -71,13 +72,13 @@ out = server.create_instance.fn(offer_id=123, disk_gb=10) if hasattr(server.crea
 check("uncached offer looked up, cap enforced", out.get("refused") and "exceeds" in out["reason"], out)
 check("lookup used search offers -n", any(c[:3] == ("search", "offers", "-n") for c in calls))
 server._OFFER_CACHE.clear()
-server._vastai_json = lambda *a, timeout=20: [] if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {}
+server._vastai_json = lambda *a, timeout=20, **_kw: [] if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {}
 out = server.create_instance.fn(offer_id=999, disk_gb=10) if hasattr(server.create_instance, "fn") else server.create_instance(offer_id=999)
 check("unknown offer refused with lookup reason", out.get("refused") and "looked up by id" in out["reason"], out)
 
 # 5. search_offers datacenter / vms_enabled filters reach the query and the output
 q = {}
-def fake_search(*args, timeout=20):
+def fake_search(*args, timeout=20, **_kw):
     q["q"] = args[2]; return [{"id": 1, "hosting_type": 1, "vms_enabled": True, "dph_total": 0.4, "dph_base": 0.39}]
 server._vastai_json = fake_search
 f = server.search_offers.fn if hasattr(server.search_offers, "fn") else server.search_offers
@@ -94,7 +95,7 @@ check("(a) create_instance has no force parameter", "force" not in inspect.signa
 LIM = {"max_concurrent": 1, "max_dph": 0.45, "min_runway_hours": 1, "max_lifetime_min": 60}
 server._limits = lambda: dict(LIM)
 def world(instances=(), credit=100, offer_dph=0.20, fail=()):
-    def fj(*args, timeout=20):
+    def fj(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")):
             if "instances" in fail: raise RuntimeError("api down")
             return list(instances)
@@ -194,7 +195,7 @@ for st in (None, "scheduling", "exited", "stopped", "offline", "loading", "creat
 # (2) race: 4 threads, max_concurrent=1, list reflects created instances
 def race(use_lock):
     created = []
-    def fj(*args, timeout=20):
+    def fj(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [{"id": c, "actual_status": None} for c in list(created)]
         if args[:2] == ("show", "user"): return {"credit": 100}
         if args[0] == "create":
@@ -227,7 +228,7 @@ for bad in (0, -1, 501, True, 10.5, "10"):
     check(f"(4) disk_gb={bad!r} refused before any API call", o.get("refused") and "disk_gb" in o["reason"], o)
 # (5) price from API only
 check("(5) price_per_hour parameter removed", "price_per_hour" not in inspect.signature(create).parameters)
-world(); server._vastai_json = lambda *a, timeout=20: [] if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {"credit": 100}
+world(); server._vastai_json = lambda *a, timeout=20, **_kw: [] if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {"credit": 100}
 o = create(offer_id=555, disk_gb=10); check("(5) price unknown -> refused", o.get("refused") and "price" in o["reason"], o)
 for badoffer in ({"id": 7, "dph_base": float("nan")}, {"id": 7, "dph_base": 0, "dph_total": 0}, {"id": 7, "dph_base": "x"}, {"id": 7, "dph_base": float("inf")}):
     world(); server._OFFER_CACHE[7] = badoffer
@@ -236,14 +237,15 @@ for badoffer in ({"id": 7, "dph_base": float("nan")}, {"id": 7, "dph_base": 0, "
 sf = server.search_offers.fn if hasattr(server.search_offers, "fn") else server.search_offers
 def boom(*a, **k): raise AssertionError("API reached")
 server._vastai_json = boom
-for kw in ({"gpu_name": "RTX_4090 type=bid"}, {"gpu_name": "a=b"}, {"region": "KR dph>0"}, {"region": ""}, {"gpu_name": "x" * 41}, {"region": "KR;ls"}):
+for kw in ({"gpu_name": "RTX_4090 type=bid"}, {"gpu_name": "a=b"}, {"region": "KR dph>0"}, {"gpu_name": "RTX 3090 verified any"}, {"gpu_name": "x" * 41}, {"region": "KR;ls"}):
     o = sf(**kw); check(f"(6) search_offers {kw} refused", o.get("refused") is True, o)
 seen = {}
-server._vastai_json = lambda *a, timeout=20: seen.update(q=a[2]) or []
+server._vastai_json = lambda *a, timeout=20, **_kw: seen.update(q=a[2]) or []
 sf(gpu_name="RTX_4090", region="KR"); check("(6) valid gpu_name/region pass", "gpu_name=RTX_4090" in seen["q"] and "geolocation=KR" in seen["q"], seen)
+o = sf(gpu_name="", region=""); check("(6) empty gpu_name/region = no filter", not o.get("refused") and "gpu_name=" not in seen["q"] and "geolocation" not in seen["q"], (o, seen))
 # (7) allowed create
 cargs = []
-def fj7(*args, timeout=20):
+def fj7(*args, timeout=20, **_kw):
     if args[:2] in (("show", "instances-v1"), ("show", "instances")): return []
     if args[:2] == ("show", "user"): return {"credit": 100}
     if args[0] == "create": cargs.append(args); return {"success": True, "new_contract": 4242, "instance_api_key": "SECRET"}
@@ -259,6 +261,43 @@ oc = a[a.index("--onstart-cmd") + 1] if "--onstart-cmd" in a else ""
 check("(7) create args: --cancel-unavail --ssh --direct, timer in onstart", all(x in a for x in ("--cancel-unavail", "--ssh", "--direct")) and "sleep 1800" in oc and "kill -9 1" in oc, a)
 led = [json.loads(l) for l in open(server.LEDGER)]
 check("(7) ledger line written", len(led) == 1 and led[0]["event"] == "create" and led[0]["instance_id"] == 4242 and led[0]["max_lifetime_minutes"] == 30, led)
+
+# (8) create is never retried; label lookup recovers or refuses
+import subprocess as _sp
+real_run, real_sleep = server._run, server.time.sleep
+server.time.sleep = lambda *_: None
+def run_factory(listed):
+    calls = []
+    def fr(args, timeout=20):
+        calls.append(list(args))
+        if args[:2] == ["create", "instance"]: return _sp.CompletedProcess(args, 124, "", "timed out")
+        if args[:2] in (["show", "instances-v1"], ["show", "instances"]): return _sp.CompletedProcess(args, 0, json.dumps(listed), "")
+        if args[:2] == ["show", "user"]: return _sp.CompletedProcess(args, 0, json.dumps({"credit": 100}), "")
+        raise AssertionError(args)
+    return fr, calls
+server._vastai_json = _orig_vastai_json
+for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-t8"}], "recover")):
+    fr, calls = run_factory(listed); server._run = fr
+    server._OFFER_CACHE.clear(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
+    open(server.LEDGER, "w").close()
+    if label == "recover":
+        # listing is empty before create, shows the instance after: switch on first create call
+        state = {"n": 0}; inner = fr
+        def fr2(args, timeout=20, inner=inner, state=state):
+            if args[:2] == ["create", "instance"]: state["n"] += 1
+            if args[:2] in (["show", "instances-v1"], ["show", "instances"]) and state["n"] == 0:
+                calls.append(list(args)); return _sp.CompletedProcess(args, 0, "[]", "")
+            return inner(args, timeout)
+        server._run = fr2
+    o = create(offer_id=7, disk_gb=10, label="t8", max_lifetime_minutes=30)
+    ncreate = sum(1 for c in calls if c[:2] == ["create", "instance"])
+    check(f"(8) rc124 create makes exactly ONE create CLI call ({label})", ncreate == 1, calls)
+    led = [json.loads(l) for l in open(server.LEDGER)]
+    if label == "refuse":
+        check("(8) not found -> refused as unknown outcome", o.get("created") is False and "check list_instances" in o.get("hint", "") and not led, o)
+    else:
+        check("(8) found by label -> returned as created + ledger", o.get("created") is True and o["instance_id"] == 99 and len(led) == 1 and led[0]["instance_id"] == 99, (o, led))
+server._run = real_run; server.time.sleep = real_sleep
 
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)
