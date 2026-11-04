@@ -17,7 +17,7 @@ A local [MCP](https://modelcontextprotocol.io) server that lets an agent (Claude
 | `get_logs` · `destroy_instance` | container logs · tear down (stops billing) |
 | `get_limits` | view the guard caps (read-only) |
 
-Guards are **hard**: no override exists (no `force`, no zero lifetime, no `set_limits`). Every refusal says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.
+Spend guards are **hard**: no override exists (no `force` on `create_instance`, no zero lifetime, no `set_limits`). Every refusal says: limits are set by JungIn in `state/mcp-config.json`; ask the lead. `destroy_instance(force=True)` still exists: it destroys an instance without the `mcp-` label (not a spend guard; agent rule: never use it on a rental the tool did not make).
 
 ## Setup
 
