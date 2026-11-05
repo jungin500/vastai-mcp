@@ -299,5 +299,78 @@ for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-t8"}], "recover
         check("(8) found by label -> returned as created + ledger", o.get("created") is True and o["instance_id"] == 99 and len(led) == 1 and led[0]["instance_id"] == 99, (o, led))
 server._run = real_run; server.time.sleep = real_sleep
 
+# ---- v1.9: tool-rented instances only; image allowlist (JungIn LNTQ-00019..21) ----
+def tool(name):
+    t = getattr(server, name); return t.fn if hasattr(t, "fn") else t
+rr, gt, dst = tool("run_remote"), tool("gpu_telemetry"), tool("destroy_instance")
+real_ssh = server._ssh
+def inst_world(label, status="running"):
+    def fj(*args, timeout=20, **_kw):
+        if args[:2] == ("show", "instance"):
+            return {"id": 5, "label": label, "actual_status": status, "public_ipaddr": "127.0.0.1", "direct_port_start": 2222}
+        raise AssertionError(args)
+    server._vastai_json = fj
+ssh_calls = []
+server._ssh = lambda inst, cmd, **k: ssh_calls.append(cmd) or {"mode": "direct", "exit_code": 0, "stdout": "G,1,2,3,4,5", "stderr": ""}
+for lbl in (None, "", "job", "my-mcp-x", "MCP-x", 42):
+    for fn, nm in ((rr, "run_remote"), (gt, "gpu_telemetry")):
+        inst_world(lbl); ssh_calls.clear()
+        o = fn(5, "echo hi") if nm == "run_remote" else fn(5)
+        check(f"(19) {nm} refuses label {lbl!r}, no ssh", o.get("refused") is True and nm in o["reason"] and not ssh_calls, o)
+for fn, nm in ((rr, "run_remote"), (gt, "gpu_telemetry")):
+    inst_world("mcp-job"); ssh_calls.clear()
+    o = fn(5, "echo hi") if nm == "run_remote" else fn(5)
+    check(f"(19) {nm} runs on an mcp- instance", not o.get("refused") and len(ssh_calls) == 1, o)
+inst_world("mcp-job", status="stopped"); ssh_calls.clear()
+o = rr(5, "echo hi"); check("(19) run_remote on a stopped mcp- instance still says not running", o.get("error") == "instance not running" and not ssh_calls, o)
+saved_prefix = server.LABEL_PREFIX; server.LABEL_PREFIX = ""
+inst_world("anything"); ssh_calls.clear()
+o = rr(5, "echo hi"); check("(19) empty LABEL_PREFIX manages nothing (fail closed)", o.get("refused") is True and not ssh_calls, o)
+server.LABEL_PREFIX = saved_prefix
+server._ssh = real_ssh
+
+# (21) destroy: no force parameter; unmanaged refused with the website pointer; managed destroyed
+check("(21) destroy_instance has no force parameter", "force" not in inspect.signature(dst).parameters
+      and list(inspect.signature(dst).parameters) == ["instance_id"])
+check("(21) no 'force' word in destroy_instance source", "force" not in inspect.getsource(dst))
+check("(21) no 'force=True' anywhere in server.py", "force=True" not in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")).read())
+run_calls = []
+real_run = server._run
+server._run = lambda args, timeout=20: run_calls.append(list(args)) or _sp.CompletedProcess(args, 0, "destroying", "")
+for lbl in (None, "", "job", "x-mcp-1"):
+    world(instances=[{"id": 9, "label": lbl}]); run_calls.clear(); open(server.LEDGER, "w").close()
+    o = dst(9)
+    check(f"(21) destroy refuses label {lbl!r}, website pointer, no CLI destroy, no ledger",
+          o.get("destroyed") is False and o.get("refused") is True and "destroy it on the Vast.ai website" in o["reason"]
+          and not run_calls and not open(server.LEDGER).read(), o)
+try:
+    dst(9, force=True); check("(21) destroy_instance(force=True) is rejected", False)
+except TypeError:
+    check("(21) destroy_instance(force=True) is rejected", True)
+world(instances=[{"id": 9, "label": "mcp-job"}]); run_calls.clear(); open(server.LEDGER, "w").close()
+o = dst(9)
+led = [json.loads(l) for l in open(server.LEDGER)]
+check("(21) destroy of an mcp- instance runs the CLI destroy + ledger", o.get("destroyed") is True and run_calls == [["destroy", "instance", "9", "-y"]]
+      and len(led) == 1 and "forced" not in led[0], (o, run_calls, led))
+server._run = real_run
+
+# (20) image allowlist
+check("(20) built-in default image is on the allowlist", server.BUILTIN_DEFAULT_IMAGE in server.ALLOWED_IMAGES and server.DEFAULT_IMAGE in server.ALLOWED_IMAGES)
+check("(20) allowlist is an immutable tuple in code", isinstance(server.ALLOWED_IMAGES, tuple) and len(server.ALLOWED_IMAGES) >= 1)
+server._vastai_json = boom
+for bad in ("ubuntu:22.04", "vastai/base-image", "vastai/base-image:@vastai-automatic-tag ", "nginx", "vastai/comfy:@vastai-automatic-tag", 5):
+    o = create(offer_id=7, disk_gb=10, image=bad)
+    check(f"(20) image {bad!r} refused before any API call", o.get("refused") and "allowed-image list" in o["reason"], o)
+saved_def = server.DEFAULT_IMAGE; server.DEFAULT_IMAGE = "evil/image:latest"
+o = create(offer_id=7, disk_gb=10)
+check("(20) a non-listed env default image refuses too", o.get("refused") and "allowed-image list" in o["reason"], o)
+server.DEFAULT_IMAGE = saved_def
+for img, want in ((None, server.BUILTIN_DEFAULT_IMAGE), ("", server.BUILTIN_DEFAULT_IMAGE), ("vastai/pytorch:@vastai-automatic-tag", "vastai/pytorch:@vastai-automatic-tag")):
+    cargs.clear(); server._vastai_json = fj7; server._OFFER_CACHE.clear()
+    server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
+    o = create(offer_id=7, disk_gb=10, image=img)
+    a = list(cargs[0]) if cargs else []
+    check(f"(20) allowed image {img!r} creates with --image {want}", o.get("created") is True and a[a.index("--image") + 1] == want, (o, a))
+
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

@@ -26,9 +26,10 @@ Design for a local MCP server that wraps the `vastai` CLI into safe, agent-frien
 ### Mutate (through policy guard)
 | Tool | Params | CLI mapping | Guard |
 |---|---|---|---|
-| `create_instance` | `offer_id, image, disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, max_lifetime_minutes?` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (no bypass); ledger `create`; strip `instance_api_key` |
-| `destroy_instance` | `id, force=False` | `destroy instance <id> -y` | label-prefix check only (NOT a ledger lookup); `force=True` overrides; ledger `destroy` |
-| `run_remote` | `id, command` | **`ssh …` (NOT `vastai execute`)** | execute is broken in 1.0.13 |
+| `create_instance` | `offer_id, image (allowlist), disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, max_lifetime_minutes?` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **image must be on `ALLOWED_IMAGES`** (in code, JungIn edits; v1.9); **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (no bypass); ledger `create`; strip `instance_api_key` |
+| `destroy_instance` | `id` | `destroy instance <id> -y` | label-prefix check only (NOT a ledger lookup); **no override** (v1.9, LNTQ-00021): unmanaged → refused, "destroy it on the Vast.ai website"; ledger `destroy` |
+| `run_remote` | `id, command` | **`ssh …` (NOT `vastai execute`)** | execute is broken in 1.0.13; **label-prefix only** (v1.9, LNTQ-00019), no override |
+| `gpu_telemetry` | `id` | `ssh … nvidia-smi` | runs a command on the instance, so the same label-prefix rule as `run_remote` (v1.9) |
 
 **Planned (not yet implemented):**
 | Tool | Notes |
@@ -52,7 +53,7 @@ On every `create`, recompute `budget_status` first and **fail closed** if a limi
 
 Spend guards are **hard** (JungIn, LNTQ-00017, 2026-11-04). `create_instance` has no `force`; the `set_limits` tool is gone; `max_lifetime_minutes` outside 1..cap is refused. Only JungIn edits the limits file.
 - `create_instance` takes no price argument: the price comes from the API (search cache or id lookup); if it cannot be determined the create is refused.
-- `destroy_instance(force=True)` — destroys an instance whose label does not carry the server prefix (e.g. a manually-created box).
+- v1.9 (JungIn LNTQ-00019..21, 2026-11-05): `destroy_instance` has no `force`; `run_remote` and `gpu_telemetry` refuse any instance whose label lacks the prefix; `create_instance` refuses any image not on `ALLOWED_IMAGES` (a tuple in `server.py`, edited by JungIn; an env `VASTAI_MCP_IMAGE` must also be on it). An empty prefix manages nothing (fail closed). `get_logs`, `instance_details`, `creation_status` and `wait_for_running` only read the Vast.ai API and run nothing on the instance, so they keep working for any instance id.
 
 When a guard fires, the error message says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.
 

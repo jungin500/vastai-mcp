@@ -8,9 +8,10 @@ Why this exists (the CLI's gaps): it adds (a) budget burn-rate / runway math and
 (b) normalized live telemetry over SSH — because `vastai execute` is broken in
 1.0.13 and in-container counters report host totals, not your quota.
 
-Safety: `create_instance` enforces a label prefix, a max-concurrent cap, a
-max-$/hr cap, and a min-runway check; `destroy_instance` only touches instances
-this server created. Tune via env vars (see below).
+Safety: `create_instance` enforces a label prefix, an image allowlist, a
+max-concurrent cap, a max-$/hr cap, and a min-runway check; `run_remote`,
+`gpu_telemetry` and `destroy_instance` act only on instances whose label carries
+the prefix (tool-rented; no override). Tune limits via env vars (see below).
 """
 from __future__ import annotations
 
@@ -75,7 +76,16 @@ LIMIT_SPECS = {
     "min_runway_hours": (lambda v: _is_num(v) and 0 <= v <= 1000, "a finite number 0..1000"),
     "max_lifetime_min": (_valid_lifetime, "an integer 1..1440"),
 }
-DEFAULT_IMAGE = os.environ.get("VASTAI_MCP_IMAGE", "vastai/base-image:@vastai-automatic-tag")
+# Images create_instance may launch (JungIn LNTQ-00020, "Allowed-image list"). Exact strings,
+# bash-capable Vast images only. Kept in code on purpose: JungIn edits this list; no env var,
+# config file or tool argument can extend it. The default image must be on it.
+ALLOWED_IMAGES = (
+    "vastai/base-image:@vastai-automatic-tag",  # the default; run in the 2026 experiment (AGENTS.md §4)
+    "vastai/pytorch:@vastai-automatic-tag",     # Vast's PyTorch image on the same base (AGENTS.md §4)
+)
+BUILTIN_DEFAULT_IMAGE = ALLOWED_IMAGES[0]
+# An env override is allowed but still has to be on ALLOWED_IMAGES, or every create is refused.
+DEFAULT_IMAGE = os.environ.get("VASTAI_MCP_IMAGE", BUILTIN_DEFAULT_IMAGE)
 SSH_KEY = os.path.expanduser(os.environ.get("VASTAI_MCP_SSH_KEY", "~/.ssh/id_ecdsa"))
 LEDGER = Path(os.environ.get(
     "VASTAI_MCP_LEDGER",
@@ -257,6 +267,19 @@ def _create_lock():
 
 def _limits_note():
     return f"limits are set by JungIn in {CONFIG_PATH}; ask the lead"
+
+
+def _is_managed(label):
+    """True only for a label that carries the tool's prefix (an instance this tool rented).
+    An empty prefix manages nothing (fail closed). JungIn LNTQ-00019 / LNTQ-00021."""
+    return bool(LABEL_PREFIX) and isinstance(label, str) and label.startswith(LABEL_PREFIX)
+
+
+def _unmanaged_refusal(instance_id, label, tool):
+    return {"refused": True, "error": "instance not rented by this tool",
+            "reason": f"{tool} acts only on instances whose label starts with '{LABEL_PREFIX}' "
+                      f"(rented by this tool); instance {instance_id} has label {label!r}. "
+                      "No override exists (JungIn LNTQ-00019..21)."}
 
 
 def _ssh_endpoint(inst):
@@ -576,11 +599,14 @@ def gpu_telemetry(instance_id: int) -> dict:
 
     Returns gpu, gpu_util_pct, vram_used_mib, vram_total_mib, temp_c, power_w.
     Uses SSH with your key because vastai's own `execute` is broken.
+    Only for instances this tool rented (label prefix); any other instance is refused.
     """
     try:
         d = _vastai_json("show", "instance", str(instance_id), timeout=8)
     except Exception:
         return {"error": "instance not found"}
+    if not _is_managed(d.get("label")):
+        return _unmanaged_refusal(instance_id, d.get("label"), "gpu_telemetry")
     status = str(d.get("actual_status"))
     if status != "running":
         if status == "loading":
@@ -620,12 +646,16 @@ def run_remote(instance_id: int, command: str, timeout_seconds: int = 30) -> dic
     timeout_seconds (default 30, max 40): the command is cut off after this and a
     structured {"timed_out": true} is returned; the whole call stays under ~50 s.
     For anything longer, start it with nohup in the background and poll its log.
+    Only for instances this tool rented (label starts with the prefix, "mcp-"); any other
+    instance is refused, with no override (JungIn LNTQ-00019).
     """
     t0 = time.time()
     try:
         d = _vastai_json("show", "instance", str(instance_id), timeout=8)
     except Exception:
         return {"error": "instance not found"}
+    if not _is_managed(d.get("label")):
+        return _unmanaged_refusal(instance_id, d.get("label"), "run_remote")
     actual_status = str(d.get("actual_status"))
     if actual_status != "running":
         return {"error": "instance not running", "status": d.get("actual_status"),
@@ -656,6 +686,8 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     cannot be disabled: accepted range is 1..max_lifetime_min from the limits file
     (None = that configured value); anything else is refused. disk_gb must be an int 1..500.
     The price must come from the API (search cache or id lookup); the caller cannot state it.
+    image: None = the default image; otherwise it must be one of the allowed images
+    (ALLOWED_IMAGES in server.py, edited by JungIn only); any other image is refused.
     Every instance the API lists counts toward max_concurrent. A create lock serialises
     the check-and-create so parallel calls cannot overshoot the cap. Invalid limits refuse. After this, poll with wait_for_running(). [UNVERIFIED: the kill-PID-1
     halt is not yet confirmed on a live instance — do not rely on it as the sole safety]
@@ -673,6 +705,10 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                 + _limits_note()}
     if not _is_int(disk_gb) or not 1 <= disk_gb <= 500:
         return {"refused": True, "reason": f"disk_gb={disk_gb!r} is not allowed: only an integer 1..500"}
+    use_image = image or DEFAULT_IMAGE
+    if not isinstance(use_image, str) or use_image not in ALLOWED_IMAGES:
+        return {"refused": True, "reason": f"image {use_image!r} is not on the allowed-image list "
+                f"{list(ALLOWED_IMAGES)}; the list is set by JungIn in server.py (ask the lead)"}
     if not _is_int(offer_id):
         return {"refused": True, "reason": f"offer_id={offer_id!r} is not an integer"}
     # --- price resolution (from the API only; the caller cannot state a price) ---
@@ -720,7 +756,7 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         if not math.isfinite(credit) or credit / dph < lim["min_runway_hours"]:
             return {"refused": True, "reason": f"projected runway {round(credit / dph, 2) if math.isfinite(credit) else credit}h is below the "
                     f"{lim['min_runway_hours']}h minimum. " + _limits_note()}
-        create_args = ["create", "instance", str(offer_id), "--image", image or DEFAULT_IMAGE,
+        create_args = ["create", "instance", str(offer_id), "--image", use_image,
                        "--disk", str(disk_gb), "--ssh", "--direct", "--cancel-unavail", "--label", full_label]
         onstart = _build_onstart(max_lifetime_minutes)
         if onstart:
@@ -799,13 +835,12 @@ def wait_for_running(instance_id: int, timeout_seconds: int = 30) -> dict:
 
 
 @mcp.tool
-def destroy_instance(instance_id: int, force: bool = False) -> dict:
+def destroy_instance(instance_id: int) -> dict:
     """Permanently destroy an instance (irreversible; deletes its disk) and stop all billing.
 
-    Only instances created by THIS server (label starts with the server prefix) can be
-    destroyed by default — a safety rail against nuking unrelated instances. The check
-    is label-prefix only (not a ledger lookup); pass force=True to override and destroy
-    an unmanaged instance anyway.
+    Only instances this tool rented (label starts with the server prefix) can be destroyed.
+    There is no override (JungIn LNTQ-00021): any other instance is refused; destroy it on
+    the Vast.ai website. The check is label-prefix only (not a ledger lookup).
     """
     try:
         insts = _instances_list()
@@ -814,18 +849,14 @@ def destroy_instance(instance_id: int, force: bool = False) -> dict:
     match = [i for i in insts if int(i.get("id", -1)) == int(instance_id)]
     if not match:
         return {"destroyed": False, "reason": f"instance {instance_id} not found in your account"}
-    lbl = str(match[0].get("label") or "")
-    unmanaged = not lbl.startswith(LABEL_PREFIX)
-    if unmanaged and not force:
-        return {"destroyed": False,
-                "reason": f"refused: label '{lbl}' was not created by this server "
-                          f"(prefix '{LABEL_PREFIX}')",
-                "hint": f"pass force=True to destroy it anyway, or run: "
-                        f"vastai destroy instance {instance_id} -y"}
+    lbl = match[0].get("label")
+    if not _is_managed(lbl):
+        return {"destroyed": False, "refused": True,
+                "reason": f"refused: label {lbl!r} was not created by this tool (prefix '{LABEL_PREFIX}'); "
+                          "destroy it on the Vast.ai website"}
     proc = _run(["destroy", "instance", str(instance_id), "-y"])
-    _ledger("destroy", instance_id=instance_id, label=lbl, forced=bool(unmanaged and force))
-    return {"destroyed": proc.returncode == 0, "instance_id": instance_id,
-            "forced": bool(unmanaged and force), "label": lbl,
+    _ledger("destroy", instance_id=instance_id, label=lbl)
+    return {"destroyed": proc.returncode == 0, "instance_id": instance_id, "label": lbl,
             "output": (proc.stdout or proc.stderr).strip()[:200]}
 
 

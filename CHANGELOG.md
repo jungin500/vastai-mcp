@@ -4,6 +4,18 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.9 — 2026-11-05 — Tool-rented instances only; image allowlist (JungIn LNTQ-00019..21)
+
+- 🔒 `run_remote` acts only on instances whose label starts with the tool prefix (`mcp-`); any other instance is refused (LNTQ-00019 "Only tool-rented machines").
+- 🔒 `gpu_telemetry` follows the same rule: it runs `nvidia-smi` on the instance over SSH. `get_logs`, `instance_details`, `creation_status`, `wait_for_running` only read the Vast.ai API and are unchanged.
+- 🔒 `create_instance` refuses any image not on `ALLOWED_IMAGES` in `server.py` (LNTQ-00020 "Allowed-image list"): `vastai/base-image:@vastai-automatic-tag` (default) and `vastai/pytorch:@vastai-automatic-tag`. The list is code, edited by JungIn; an env default image off the list refuses every create.
+- 🔒 `destroy_instance` loses `force` (LNTQ-00021 "Remove force"): an unmanaged instance is refused with "destroy it on the Vast.ai website". The `forced` result and ledger field are gone.
+- 🔒 An empty `LABEL_PREFIX` manages nothing (fail closed).
+- 🧪 `test_offline.py`: refusal/allow cases for each tool, "no force parameter on destroy_instance", the image allowlist (incl. env default).
+- ⚠️ A running MCP server keeps the old code until it is reconnected.
+
+---
+
 ## v1.8 — 2026-11-04 — Spend-guard overrides removed (JungIn LNTQ-00017)
 
 - 🔒 `create_instance` loses `force`: the concurrency, max $/hr and runway guards refuse unconditionally; a failed API check (instances list, balance) refuses too. The "bypassed with force=True" warnings and the `forced` result/ledger field are gone.

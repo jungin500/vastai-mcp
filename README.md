@@ -17,7 +17,11 @@ A local [MCP](https://modelcontextprotocol.io) server that lets an agent (Claude
 | `get_logs` · `destroy_instance` | container logs · tear down (stops billing) |
 | `get_limits` | view the guard caps (read-only) |
 
-Spend guards are **hard**: no override exists (no `force` on `create_instance`, no zero lifetime, no `set_limits`). Every refusal says: limits are set by JungIn in `state/mcp-config.json`; ask the lead. `destroy_instance(force=True)` still exists: it destroys an instance without the `mcp-` label (not a spend guard; agent rule: never use it on a rental the tool did not make).
+Spend guards are **hard**: no override exists (no `force` on `create_instance`, no zero lifetime, no `set_limits`). Every refusal says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.
+
+**Tool-rented instances only (v1.9, JungIn LNTQ-00019..21):** `run_remote`, `gpu_telemetry` and `destroy_instance` act only on instances whose label starts with the tool's prefix (`mcp-`); any other instance is refused. `destroy_instance` has no `force` parameter: an unmanaged instance is refused with "destroy it on the Vast.ai website". `create_instance` launches only images on the allowed-image list in `mcp-server/server.py` (`ALLOWED_IMAGES`: `vastai/base-image:@vastai-automatic-tag`, the default, and `vastai/pytorch:@vastai-automatic-tag`); JungIn edits that list in code.
+
+> **After updating, reconnect the MCP server** (`/mcp` → reconnect `vastai`, or restart the client): a running server keeps the old code, including `destroy_instance(force=True)`, until it is restarted.
 
 ## Setup
 
