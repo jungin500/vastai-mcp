@@ -36,3 +36,10 @@
   "[UNVERIFIED]" note does not travel with the field. Confirm a destructive action by reading the state back
   (re-list), not by the tool's exit code, and write the ledger from the confirmed state.
 
+
+## 2026-11-06 — A launchd job ran with a PATH that had no `vastai`, so the watchdog could never destroy anything
+- **Failure:** v1.10's plist set no `EnvironmentVariables`; launchd runs jobs with `/usr/bin:/bin:/usr/sbin:/sbin`, `vastai`
+  is in `~/.local/bin`. Review probe: `env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin … exp2.py` → `rc 125 could not run vastai`,
+  every run exit 2, logged only to a file nobody reads.
+- **Generalises to:** a scheduled job must be tested under the scheduler's environment (`env -i PATH=<the plist's PATH>`),
+  and a backstop that fails must write somewhere a reader checks (v1.10.1: `state/watchdog.alert` + heartbeat).

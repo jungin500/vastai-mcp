@@ -4,6 +4,16 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.10.1 — 2026-11-06 — watchdog review round 1
+
+- 🛠️ launchd PATH: `scripts/install-watchdog.sh` resolves `command -v vastai`, refuses without it, and writes `EnvironmentVariables` PATH (that dir + `/usr/bin:/bin:/usr/sbin:/sbin`). The watchdog itself fails the run (exit 2, alert after 3) when `vastai` is not on PATH.
+- 🚨 Visibility: `state/watchdog.alert` (one JSON line per problem: `ts`, `kind`, `instance_id`; kinds `consecutive_failures` (≥3), `destroy_failed`, `no_age`, `bad_start_date`, `age_disagreement`, `invalid_id`), `state/watchdog.heartbeat` every run, every kept id named with its reason in `watchdog.log`.
+- 📏 `start_date` bounds: after 2020-01-01, ≤ now+60 s, ≥ ledger create ts − 5 min; bool/non-int/non-positive ids rejected. API vs ledger age gap > 10 min → the older (ledger) age wins, logged (a stop/start reset must not make an instance young).
+- 🕰️ `start_date` in seconds, ms (by magnitude) or ISO 8601; no age at all → first-seen time in `state/watchdog-seen.json` + alert.
+- 📝 Invalid config logs `config invalid …, using 180`.
+- 🧰 Installer: plist rendered by `scripts/launchd/render_plist.py` (plistlib, XML-escaped, no sed), linted in a temp file before bootout; refuses a repo directly in `$HOME`; `--render <out>` for tests. New `scripts/test-install-watchdog.sh` (11 checks, never calls launchctl).
+- 🧪 `test_watchdog.py` 17 → 48 checks. Fixture change: `cre()` writes a ledger `ts` only when given (the old default ts=now with a start 61 min earlier is the inconsistent input the new bound rejects); "one log line per run" now counts `run:` lines (kept lines are logged too).
+
 ## v1.10 — 2026-11-06 — Mac-side watchdog (JungIn LNTQ-00016 round 2)
 
 - 🛡️ New `mcp-server/watchdog.py`: destroy-only, run by launchd every 10 min; destroys `mcp-` instances past their lifetime through `destroy_instance`. Lifetime from the ledger create line, else config; age from API `start_date`, else ledger ts. Ledger `watchdog_destroy`/`watchdog_failed`, `state/watchdog.log`, lock against overlap, `--dry-run`, exit 2 on API failure.

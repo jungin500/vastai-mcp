@@ -9,6 +9,7 @@ os.environ["VASTAI_MCP_CONFIG"] = str(d / "cfg.json")
 os.environ["VASTAI_MCP_LOCK"] = str(d / ".create.lock")
 os.environ["VASTAI_WATCHDOG_LOG"] = str(d / "watchdog.log")
 os.environ["VASTAI_WATCHDOG_LOCK"] = str(d / ".watchdog.lock")
+os.environ["VASTAI_WATCHDOG_STATE"] = str(d / "wstate")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server, watchdog  # noqa: E402
 
@@ -16,6 +17,7 @@ def _no_api(*a, **k): raise AssertionError("real API reached")
 server._run = _no_api; server._vastai_json = _no_api
 NOW = 2_000_000_000.0
 watchdog._time = lambda: NOW
+watchdog._which = lambda n: "/fake/bin/vastai"
 fails = 0
 def check(name, ok, info=""):
     global fails
@@ -25,6 +27,7 @@ def check(name, ok, info=""):
 def setup(insts, ledger=(), cfg=None, list_fail=False, destroy_result=None):
     Path(os.environ["VASTAI_MCP_LEDGER"]).write_text("".join(json.dumps(x) + "\n" for x in ledger))
     Path(os.environ["VASTAI_WATCHDOG_LOG"]).write_text("")
+    import shutil as _sh; _sh.rmtree(os.environ["VASTAI_WATCHDOG_STATE"], ignore_errors=True)
     p = Path(os.environ["VASTAI_MCP_CONFIG"])
     p.write_text(json.dumps(cfg)) if cfg is not None else (p.exists() and p.unlink())
     calls = []
@@ -48,7 +51,10 @@ def ledger_events():
 
 def inst(i, label, age_min):
     return {"id": i, "label": label, "start_date": NOW - age_min * 60}
-cre = lambda i, life, ts=NOW: {"ts": ts, "event": "create", "instance_id": i, "max_lifetime_minutes": life}
+def cre(i, life, ts=None):
+    e = {"event": "create", "instance_id": i, "max_lifetime_minutes": life}
+    if ts is not None: e["ts"] = ts
+    return e
 
 # under / at / over the lifetime (ledger lifetime 60)
 for age, want in ((59, []), (60, []), (61, [1])):
@@ -56,7 +62,7 @@ for age, want in ((59, []), (60, []), (61, [1])):
     rc, _ = go()
     check(f"age {age} vs lifetime 60 -> destroy {want}", rc == 0 and c == want, c)
 check("watchdog_destroy ledger line written", "watchdog_destroy" in ledger_events())
-check("one log line per run", len(Path(os.environ["VASTAI_WATCHDOG_LOG"]).read_text().splitlines()) == 1)
+check("one run line per run", sum(l.split(" ", 1)[1].startswith("run:") for l in Path(os.environ["VASTAI_WATCHDOG_LOG"]).read_text().splitlines()) == 1)
 
 # non-mcp never touched
 c = setup([inst(2, "manual-box", 10_000), inst(3, None, 10_000), inst(4, "xmcp-", 10_000)])
@@ -73,7 +79,7 @@ go(); check("no ledger line: config lifetime 30 used (age 29 kept)", c == [], c)
 c = setup([{"id": 6, "label": "mcp-c"}], [cre(6, 60, ts=NOW - 90 * 60)])
 go(); check("no start_date: ledger ts gives age 90 > 60, destroyed", c == [6], c)
 c = setup([{"id": 7, "label": "mcp-d"}], [])
-go(); check("no start_date and no ledger: kept, never guessed", c == [], c)
+go(); check("no start_date and no ledger: kept on first sight (first-seen age 0)", c == [], c)
 
 # API failure
 c = setup([inst(8, "mcp-e", 999)], list_fail=True)
@@ -105,6 +111,89 @@ check("destroy failure -> watchdog_failed ledger + log", rc == 0 and "watchdog_f
 def boom(iid): raise RuntimeError("x")
 setup([inst(14, "mcp-j", 999)], [cre(14, 60)]); server.destroy_instance = boom
 rc, _ = go(); check("destroy raising: no exception, failure recorded", rc == 0 and "watchdog_failed" in ledger_events())
+
+# ---- v1.10.1 (review round 1) ----
+W = Path(os.environ["VASTAI_WATCHDOG_STATE"])
+def alerts():
+    p = W / "watchdog.alert"
+    return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+def kinds(): return [a["kind"] for a in alerts()]
+LOG = lambda: Path(os.environ["VASTAI_WATCHDOG_LOG"]).read_text()
+
+# finding 3: bounds
+for name, sd in (("start_date 0", 0), ("start_date 1", 1), ("start_date '0'", "0"),
+                 ("start_date 2019", 1546300800), ("start 2 min in the future", NOW + 120)):
+    c = setup([{"id": 20, "label": "mcp-k", "start_date": sd}], [cre(20, 60, ts=NOW - 5 * 60)])
+    go(); check(f"F3 {name} rejected, fresh instance (ledger 5 min) kept", c == [] and "bad_start_date" in kinds(), (c, kinds()))
+c = setup([{"id": 21, "label": "mcp-l", "start_date": NOW - 90 * 60}], [cre(21, 60, ts=NOW - 30 * 60)])
+go(); check("F3 start 60 min before ledger create ts rejected (ledger age 30 < 60 kept)", c == [] and "rejected" in LOG(), (c, LOG()))
+c = setup([{"id": 22, "label": "mcp-m", "start_date": NOW - 63 * 60}], [cre(22, 60, ts=NOW - 61 * 60)])
+go(); check("F3 start 2 min before ledger ts accepted (age 63 > 60 destroyed)", c == [22], c)
+for bad in (True, "1", 1.0, None, -1):
+    c = setup([{"id": bad, "label": "mcp-n", "start_date": NOW - 999 * 60}], [cre(1, 60, ts=NOW - 999 * 60)])
+    go(); check(f"F3 id {bad!r} rejected, nothing destroyed", c == [] and "invalid_id" in kinds(), (c, kinds()))
+# finding 5 via 3: stop/start reset -> older ledger age wins
+c = setup([{"id": 23, "label": "mcp-o", "start_date": NOW - 5 * 60}], [cre(23, 60, ts=NOW - 600 * 60)])
+go(); check("F3/F5 API age 5 vs ledger age 600: older wins, destroyed", c == [23], c)
+check("F3/F5 disagreement alerted and logged", "age_disagreement" in kinds() and "using the older" in LOG(), (kinds(), LOG()))
+c = setup([{"id": 24, "label": "mcp-p", "start_date": NOW - 30 * 60}], [cre(24, 60, ts=NOW - 25 * 60)])
+go(); check("F3 5 min gap is no disagreement (api age, kept, no alert)", c == [] and alerts() == [], (c, alerts()))
+
+# finding 4: formats
+c = setup([{"id": 30, "label": "mcp-q", "start_date": (NOW - 61 * 60) * 1000}], [], cfg={"max_lifetime_min": 60})
+go(); check("F4 start_date in ms parsed (age 61 > config 60, destroyed)", c == [30], c)
+c = setup([{"id": 30, "label": "mcp-q", "start_date": (NOW - 59 * 60) * 1000}], [], cfg={"max_lifetime_min": 60})
+go(); check("F4 start_date in ms parsed (age 59 kept)", c == [], c)
+from datetime import datetime, timezone
+iso = datetime.fromtimestamp(NOW - 61 * 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+c = setup([{"id": 31, "label": "mcp-r", "start_date": iso}], [], cfg={"max_lifetime_min": 60})
+go(); check("F4 ISO 8601 start_date parsed, no ledger (age 61 destroyed)", c == [31], (c, iso))
+iso2 = datetime.fromtimestamp(NOW - 61 * 60, timezone.utc).isoformat()
+c = setup([{"id": 31, "label": "mcp-r", "start_date": iso2}], [], cfg={"max_lifetime_min": 60})
+go(); check("F4 ISO 8601 with +00:00 parsed", c == [31], (c, iso2))
+c = setup([{"id": 32, "label": "mcp-s", "start_date": str(NOW - 61 * 60)}], [], cfg={"max_lifetime_min": 60})
+go(); check("F4 numeric string seconds parsed", c == [32], c)
+# first-seen fallback
+c = setup([{"id": 33, "label": "mcp-t"}], [], cfg={"max_lifetime_min": 60})
+go()
+seen = json.loads((W / "watchdog-seen.json").read_text())
+check("F4 no age: first-seen recorded + no_age alert", seen == {"33": NOW} and "no_age" in kinds(), (seen, kinds()))
+watchdog._time = lambda: NOW + 61 * 60
+c.clear(); go()
+check("F4 no age: destroyed 61 min after first seen", c == [33], c)
+watchdog._time = lambda: NOW
+c = setup([{"id": 34, "label": "mcp-u", "start_date": "garbage"}], [])
+go(); check("F4 unparseable start_date: bad_start_date + no_age alerts", {"bad_start_date", "no_age"} <= set(kinds()), kinds())
+
+# finding 2: alert file, heartbeat, kept named
+c = setup([inst(40, "mcp-v", 5)], [])
+go()
+hb = json.loads((W / "watchdog.heartbeat").read_text())
+check("F2 heartbeat written each run", hb.get("ts") == NOW and hb.get("result") == "ok", hb)
+check("F2 kept instance named with reason in log", "kept 40: age 5.0 <= lifetime" in LOG(), LOG())
+c = setup([inst(41, "mcp-w", 999)], [], list_fail=True)
+go(); go()
+check("F2 two failed runs: no alert yet", "consecutive_failures" not in kinds(), kinds())
+go()
+a = [x for x in alerts() if x["kind"] == "consecutive_failures"]
+check("F2 third failed run: consecutive_failures alert with ts/kind/instance_id", len(a) == 1 and a[0]["count"] == 3 and set(a[0]) >= {"ts", "kind", "instance_id"}, a)
+check("F2 heartbeat on failure says failed", json.loads((W / "watchdog.heartbeat").read_text())["result"] == "failed")
+server._instances_list = lambda deadline=None: []
+go(); check("F2 a good run resets the failure count", json.loads((W / "watchdog-fails.json").read_text())["consecutive_failures"] == 0)
+c = setup([inst(42, "mcp-x", 999)], [], destroy_result={"destroyed": False, "reason": "still listed"})
+go()
+a = [x for x in alerts() if x["kind"] == "destroy_failed"]
+check("F2 failed destroy alerted with instance id", len(a) == 1 and a[0]["instance_id"] == 42, alerts())
+# finding 1 (watchdog side): vastai not on PATH
+c = setup([inst(43, "mcp-y", 999)], [])
+watchdog._which = lambda n: None
+rc, out = go()
+watchdog._which = lambda n: "/fake/bin/vastai"
+check("F1 vastai not on PATH: exit 2, watchdog_failed, heartbeat failed", rc == 2 and "watchdog_failed" in ledger_events()
+      and json.loads((W / "watchdog.heartbeat").read_text())["reason"] == "vastai not on PATH", (rc, out))
+# finding 6/7: invalid config logged
+c = setup([inst(44, "mcp-z", 5)], [], cfg={"max_lifetime_min": "x"})
+go(); check("F7 invalid config logged with the 180 fallback", "config invalid" in LOG() and "using 180" in LOG(), LOG())
 
 print(f"\n{'ALL PASS' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

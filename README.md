@@ -44,7 +44,9 @@ Tools then appear as `mcp__vastai__*`. Start with `budget_status` / `search_offe
 The in-container self-stop timer does not stop the container (Docker test 2026-11-05). The money backstop is a destroy-only job on the Mac: `mcp-server/watchdog.py`, run by launchd every 10 minutes. It lists instances through the server's own code and calls `destroy_instance` on every `mcp-` instance older than its lifetime; it never touches any other instance and never creates one.
 
 - Lifetime: the ledger `create` line's `max_lifetime_minutes` for that id, else the config `max_lifetime_min` (built-in 180 if the config is invalid).
-- Age: the API `start_date`, else the ledger `create` ts; with neither, the instance is kept (never guessed).
+- Age: the API `start_date` (seconds, ms or ISO 8601; rejected if before 2020-01-01, > 60 s ahead, or > 5 min before the ledger create ts) and the ledger `create` ts; if they disagree by > 10 min the older age wins (a stop/start must not reset the clock). With neither, the first time the watchdog saw the instance (`state/watchdog-seen.json`), plus an alert.
+- **Alert file `state/watchdog.alert`**: one JSON line per problem (`ts`, `kind`, `instance_id`): 3+ consecutive failed runs, a failed destroy, an instance with no age, a rejected `start_date`, an age disagreement, an invalid id. **Heartbeat `state/watchdog.heartbeat`**: one JSON object (`ts`, `result`, counts) rewritten every run. The Master's hourly check reads both: an alert line or a heartbeat older than ~30 min means look now.
+- Install puts the directory of `vastai` into the job's PATH (launchd's own PATH lacks `~/.local/bin`) and refuses without `vastai`. Installer tests: `scripts/test-install-watchdog.sh`.
 - Writes `watchdog_destroy` / `watchdog_failed` ledger lines and one line per run to `state/watchdog.log`. A lock (`state/.watchdog.lock`) refuses overlapping runs. Exit 0 normally, 2 on API failure; it never raises.
 - `mcp-server/.venv/bin/python -B mcp-server/watchdog.py --dry-run` prints what it would destroy.
 - Install: `scripts/install-watchdog.sh` (idempotent; `--uninstall` removes it). Template: `scripts/launchd/dev.dailylime.vastai-watchdog.plist`.
