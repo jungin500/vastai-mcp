@@ -4,6 +4,12 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.10 — 2026-11-06 — Mac-side watchdog (JungIn LNTQ-00016 round 2)
+
+- 🛡️ New `mcp-server/watchdog.py`: destroy-only, run by launchd every 10 min; destroys `mcp-` instances past their lifetime through `destroy_instance`. Lifetime from the ledger create line, else config; age from API `start_date`, else ledger ts. Ledger `watchdog_destroy`/`watchdog_failed`, `state/watchdog.log`, lock against overlap, `--dry-run`, exit 2 on API failure.
+- 🧪 `mcp-server/test_watchdog.py` (mocks only, 17 checks).
+- 🔧 `scripts/launchd/dev.dailylime.vastai-watchdog.plist` + `scripts/install-watchdog.sh` (idempotent, `--uninstall`). Not installed by this change.
+
 ## v1.9.2 — 2026-11-06 — Verifier round 1 fixes
 
 - 🛡️ `destroy_instance` has ONE 50 s wall-clock deadline for the whole call (first list, destroy CLI, re-lists). Each CLI call gets `min(remaining, 10)` s; no re-list starts after the deadline. Unconfirmed: `destroyed: false`, reason "could not confirm within 50 s", `destroy_failed` ledger line. Before, 15 s calls could take 75–80 s (fake-clock tests, new `(R5)` checks).
