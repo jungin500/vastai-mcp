@@ -4,6 +4,18 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.9.1 — 2026-11-05 — Review round 1 fixes
+
+- 🔒 `get_logs` gets the same label gate as `run_remote`: one `show instance`, then refused unless the label starts with `mcp-` (logs can hold env dumps and tokens).
+- 🛡️ `destroy_instance` reports `destroyed: true` only after a re-list shows the instance gone (up to 3 re-lists, bounded to stay under the client's ~60 s); a CLI exit 0 with an error text (e.g. `failed: 401`) is not success. The ledger gets `destroy` only on a confirmed destroy, otherwise `destroy_failed` with the reason.
+- 🛡️ `run_remote`, `gpu_telemetry`, `get_logs`: a `show instance` result that is not a dict refuses cleanly (no `AttributeError`).
+- 🛡️ `destroy_instance`: list entries with a missing or non-numeric id are skipped, not fatal.
+- 🔒 `vastai/pytorch:@vastai-automatic-tag` dropped from `ALLOWED_IMAGES` (no recorded run shows it bash-capable); the server.py comment no longer overstates AGENTS.md §4.
+- 🔒 `LABEL_PREFIX` is fixed to `mcp-` in code (no `VASTAI_MCP_LABEL_PREFIX`). The label is the whole identity: an instance named `mcp-…` by hand on the website counts as tool-rented.
+- ⚠️ Self-stop timer is no longer called a money safety (result field `auto_destruct`, docstrings, README, MCP-DESIGN.md, AGENTS.md): a timer is set, but a Docker test on 2026-11-05 showed it does not stop the container; destroy by hand. The timer itself stays (LNTQ-00016, JungIn's call).
+- 🧪 `test_offline.py`: get_logs gate, confirmed destroy + ledger, non-dict lookups, malformed list entries, allowlist, fixed prefix, pinned ssh arguments for `run_remote`/`gpu_telemetry`.
+- ⚠️ A running MCP server keeps the old code until it is reconnected.
+
 ## v1.9 — 2026-11-05 — Tool-rented instances only; image allowlist (JungIn LNTQ-00019..21)
 
 - 🔒 `run_remote` acts only on instances whose label starts with the tool prefix (`mcp-`); any other instance is refused (LNTQ-00019 "Only tool-rented machines").

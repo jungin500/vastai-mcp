@@ -27,7 +27,7 @@ Design for a local MCP server that wraps the `vastai` CLI into safe, agent-frien
 | Tool | Params | CLI mapping | Guard |
 |---|---|---|---|
 | `create_instance` | `offer_id, image (allowlist), disk=10, ssh=true, direct=true, label, env?, onstart_cmd?, bid_price?, max_lifetime_minutes?` | `create instance <id> --image … --disk N --ssh --direct --cancel-unavail --label <prefix>-<label> --raw` | enforce label prefix; **image must be on `ALLOWED_IMAGES`** (in code, JungIn edits; v1.9); **always `--cancel-unavail`**; **reject if** `running_count >= max_concurrent` **or** projected `burn × min_runway_h > credit` (no bypass); ledger `create`; strip `instance_api_key` |
-| `destroy_instance` | `id` | `destroy instance <id> -y` | label-prefix check only (NOT a ledger lookup); **no override** (v1.9, LNTQ-00021): unmanaged → refused, "destroy it on the Vast.ai website"; ledger `destroy` |
+| `destroy_instance` | `id` | `destroy instance <id> -y` | label-prefix check only (NOT a ledger lookup); **no override** (v1.9, LNTQ-00021): unmanaged → refused, "destroy it on the Vast.ai website"; `destroyed: true` only after a re-list shows the id gone (v1.9.1); ledger `destroy` on a confirmed destroy, else `destroy_failed` with the reason |
 | `run_remote` | `id, command` | **`ssh …` (NOT `vastai execute`)** | execute is broken in 1.0.13; **label-prefix only** (v1.9, LNTQ-00019), no override |
 | `gpu_telemetry` | `id` | `ssh … nvidia-smi` | runs a command on the instance, so the same label-prefix rule as `run_remote` (v1.9) |
 
@@ -43,7 +43,7 @@ Design for a local MCP server that wraps the `vastai` CLI into safe, agent-frien
 max_concurrent_instances   # soft cap on simultaneous rentals (no override; JungIn edits the limits file)
 max_burn_usd_per_hr        # refuse create that pushes total burn above this (no override)
 min_runway_hours           # refuse create if credit/burn < this (no override)
-label_prefix               # e.g. "agentfleet-"; every instance must carry it
+label_prefix               # fixed "mcp-" in server.py (no override); every tool-rented instance carries it
 deadman_ttl_minutes        # optional auto-destroy per instance
 require_credit_only        # (planned) refuse to run against a card-billable account
 ```
@@ -53,7 +53,8 @@ On every `create`, recompute `budget_status` first and **fail closed** if a limi
 
 Spend guards are **hard** (JungIn, LNTQ-00017, 2026-11-04). `create_instance` has no `force`; the `set_limits` tool is gone; `max_lifetime_minutes` outside 1..cap is refused. Only JungIn edits the limits file.
 - `create_instance` takes no price argument: the price comes from the API (search cache or id lookup); if it cannot be determined the create is refused.
-- v1.9 (JungIn LNTQ-00019..21, 2026-11-05): `destroy_instance` has no `force`; `run_remote` and `gpu_telemetry` refuse any instance whose label lacks the prefix; `create_instance` refuses any image not on `ALLOWED_IMAGES` (a tuple in `server.py`, edited by JungIn; an env `VASTAI_MCP_IMAGE` must also be on it). An empty prefix manages nothing (fail closed). `get_logs`, `instance_details`, `creation_status` and `wait_for_running` only read the Vast.ai API and run nothing on the instance, so they keep working for any instance id.
+- v1.9.1 (review round 1, 2026-11-05): `get_logs` gets the same label gate as `run_remote` (logs can hold secrets). `LABEL_PREFIX` is fixed to `mcp-` in code (no env override); the label is the whole identity, so an instance named `mcp-…` by hand on the website counts as tool-rented. `ALLOWED_IMAGES` is only `vastai/base-image:@vastai-automatic-tag` (pytorch dropped: no recorded run). A `show instance` result that is not a dict refuses cleanly.
+- v1.9 (JungIn LNTQ-00019..21, 2026-11-05): `destroy_instance` has no `force`; `run_remote` and `gpu_telemetry` refuse any instance whose label lacks the prefix; `create_instance` refuses any image not on `ALLOWED_IMAGES` (a tuple in `server.py`, edited by JungIn; an env `VASTAI_MCP_IMAGE` must also be on it). An empty prefix manages nothing (fail closed). `instance_details`, `creation_status` and `wait_for_running` only read the Vast.ai API and run nothing on the instance, so they keep working for any instance id (`get_logs` was in this list until v1.9.1).
 
 When a guard fires, the error message says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.
 
@@ -90,11 +91,11 @@ The MCP server is **stateless** and reconnects cleanly on restart. Client auto-r
 
 **Key principle:** a server-side watchdog is NOT a sufficient safety mechanism — it dies with the server. The teardown safety must be independent of both the client and the server.
 
-### 2. Money-safety self-destruct (the independent safety)
+### 2. Self-stop timer (NOT a money safety: measured ineffective)
 
-`create_instance` now accepts a `max_lifetime_minutes` parameter (default `180`; configurable via env `VASTAI_MCP_MAX_LIFETIME_MIN`; accepted range `1..max_lifetime_min` from the limits file; `0`, negative or above the cap is refused, so it cannot be disabled; a limits-file/env value below 1 falls back to 180). It bakes a **detached timer** into the instance's `onstart` script that, after the TTL elapses, halts the container by killing PID 1. A halted container transitions to `exited`, at which point GPU billing stops — so a disconnected or dead client or server cannot leave GPU billing running indefinitely.
+`create_instance` now accepts a `max_lifetime_minutes` parameter (default `180`; configurable via env `VASTAI_MCP_MAX_LIFETIME_MIN`; accepted range `1..max_lifetime_min` from the limits file; `0`, negative or above the cap is refused, so it cannot be disabled; a limits-file/env value below 1 falls back to 180). It bakes a **detached timer** into the instance's `onstart` script that runs `kill -9 1` after the TTL.
 
-> **[UNVERIFIED — pending a live test once a concurrency slot is free]** The PID-1-kill halt mechanism described above has not yet been confirmed in a live paid instance. Treat as designed behavior until validated.
+> **Measured ineffective:** a timer is set, but a Docker test on 2026-11-05 showed it does not stop the container; destroy by hand. Inside a PID namespace PID 1 ignores a SIGKILL sent from inside the container (`kill` returns 0, nothing happens); only an outside kill (host or Vast API) stops it. Evidence: Agentic-Engineering `openspec/changes/open-items-gpu-window/evidence/stop-timer-docker-test.md` (ubuntu:24.04, three PID 1 shapes; a real Vast container is not tested). There is therefore no teardown safety independent of client and server today. The timer stays until JungIn decides (LNTQ-00016).
 
 ### 3. Storage-accurate pricing
 

@@ -347,7 +347,15 @@ try:
     dst(9, force=True); check("(21) destroy_instance(force=True) is rejected", False)
 except TypeError:
     check("(21) destroy_instance(force=True) is rejected", True)
-world(instances=[{"id": 9, "label": "mcp-job"}]); run_calls.clear(); open(server.LEDGER, "w").close()
+# the list reflects the destroy (v1.9.1: destroyed=True needs a re-list showing it gone)
+_gone = {"v": False}
+def _fj_gone(*args, timeout=20, **_kw):
+    if args[:2] in (("show", "instances-v1"), ("show", "instances")):
+        return [] if _gone["v"] else [{"id": 9, "label": "mcp-job"}]
+    raise AssertionError(args)
+server._vastai_json = _fj_gone
+server._run = lambda args, timeout=20: run_calls.append(list(args)) or _gone.update(v=True) or _sp.CompletedProcess(args, 0, "destroying", "")
+run_calls.clear(); open(server.LEDGER, "w").close()
 o = dst(9)
 led = [json.loads(l) for l in open(server.LEDGER)]
 check("(21) destroy of an mcp- instance runs the CLI destroy + ledger", o.get("destroyed") is True and run_calls == [["destroy", "instance", "9", "-y"]]
@@ -358,19 +366,147 @@ server._run = real_run
 check("(20) built-in default image is on the allowlist", server.BUILTIN_DEFAULT_IMAGE in server.ALLOWED_IMAGES and server.DEFAULT_IMAGE in server.ALLOWED_IMAGES)
 check("(20) allowlist is an immutable tuple in code", isinstance(server.ALLOWED_IMAGES, tuple) and len(server.ALLOWED_IMAGES) >= 1)
 server._vastai_json = boom
-for bad in ("ubuntu:22.04", "vastai/base-image", "vastai/base-image:@vastai-automatic-tag ", "nginx", "vastai/comfy:@vastai-automatic-tag", 5):
+for bad in ("ubuntu:22.04", "vastai/base-image", "vastai/base-image:@vastai-automatic-tag ", "nginx", "vastai/comfy:@vastai-automatic-tag", 5,
+            "vastai/pytorch:@vastai-automatic-tag", "vastai/vllm:@vastai-automatic-tag"):
     o = create(offer_id=7, disk_gb=10, image=bad)
     check(f"(20) image {bad!r} refused before any API call", o.get("refused") and "allowed-image list" in o["reason"], o)
 saved_def = server.DEFAULT_IMAGE; server.DEFAULT_IMAGE = "evil/image:latest"
 o = create(offer_id=7, disk_gb=10)
 check("(20) a non-listed env default image refuses too", o.get("refused") and "allowed-image list" in o["reason"], o)
 server.DEFAULT_IMAGE = saved_def
-for img, want in ((None, server.BUILTIN_DEFAULT_IMAGE), ("", server.BUILTIN_DEFAULT_IMAGE), ("vastai/pytorch:@vastai-automatic-tag", "vastai/pytorch:@vastai-automatic-tag")):
+for img, want in ((None, server.BUILTIN_DEFAULT_IMAGE), ("", server.BUILTIN_DEFAULT_IMAGE), (server.BUILTIN_DEFAULT_IMAGE, server.BUILTIN_DEFAULT_IMAGE)):
     cargs.clear(); server._vastai_json = fj7; server._OFFER_CACHE.clear()
     server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
     o = create(offer_id=7, disk_gb=10, image=img)
     a = list(cargs[0]) if cargs else []
     check(f"(20) allowed image {img!r} creates with --image {want}", o.get("created") is True and a[a.index("--image") + 1] == want, (o, a))
+
+# ---- v1.9.1 (review round 1) ----
+gl_ = tool("get_logs")
+SHOW = {"id": 5, "label": "mcp-job", "actual_status": "running", "public_ipaddr": "127.0.0.1", "direct_port_start": 2222}
+def show_world(result):
+    def fj(*args, timeout=20, **_kw):
+        if args[:2] == ("show", "instance"): return result
+        raise AssertionError(args)
+    server._vastai_json = fj
+# (R1) get_logs: same label gate as run_remote; one show instance, no `vastai logs` on refusal
+log_calls = []
+real_run = server._run
+server._run = lambda args, timeout=20: log_calls.append(list(args)) or _sp.CompletedProcess(args, 0, "export AWS_SECRET=hunter2", "")
+for lbl in (None, "", "prod-other", "MCP-x", "x-mcp-1", 42):
+    show_world({**SHOW, "label": lbl}); log_calls.clear()
+    o = gl_(5)
+    check(f"(R1) get_logs refuses label {lbl!r}, no logs call", o.get("refused") is True and "get_logs" in o["reason"]
+          and not log_calls and "hunter2" not in json.dumps(o), o)
+show_calls = []
+def fj_count(*args, timeout=20, **_kw):
+    show_calls.append(args); return dict(SHOW)
+server._vastai_json = fj_count; log_calls.clear()
+o = gl_(5, tail=50)
+check("(R1) get_logs on an mcp- instance: one show, then logs", "hunter2" in (o.get("logs") or "") and len(show_calls) == 1
+      and log_calls == [["logs", "5", "--tail", "50"]], (o, show_calls, log_calls))
+server._run = real_run
+# (R3) a non-dict `show instance` result refuses cleanly in run_remote, gpu_telemetry, get_logs
+ssh_calls = []
+server._ssh = lambda inst, cmd, **k: ssh_calls.append((inst, cmd, k)) or {"mode": "direct", "exit_code": 0, "stdout": "G,1,2,3,4,5", "stderr": ""}
+server._run = lambda args, timeout=20: log_calls.append(list(args)) or _sp.CompletedProcess(args, 0, "x", "")
+for bad in ([], [dict(SHOW)], None, "str", 7):
+    for fn, nm in ((rr, "run_remote"), (gt, "gpu_telemetry"), (gl_, "get_logs")):
+        show_world(bad); ssh_calls.clear(); log_calls.clear()
+        try:
+            o = fn(5, "echo hi") if nm == "run_remote" else fn(5)
+            ok = o.get("error") == "instance not found" and not ssh_calls and not log_calls
+        except Exception as e:
+            o, ok = repr(e), False
+        check(f"(R3) {nm} with show result {bad!r:.30} refuses cleanly", ok, o)
+server._run = real_run
+# (R7) run_remote / gpu_telemetry pass the exact ssh arguments
+show_world(dict(SHOW)); ssh_calls.clear()
+rr(5, "echo hi")
+check("(R7) run_remote ssh args pinned", ssh_calls == [(SHOW, "echo hi", {"timeout": 30, "max_total": 48})], ssh_calls)
+show_world(dict(SHOW)); ssh_calls.clear()
+rr(5, "uptime", timeout_seconds=99)
+check("(R7) run_remote clips timeout_seconds to 40", ssh_calls == [(SHOW, "uptime", {"timeout": 40, "max_total": 48})], ssh_calls)
+show_world(dict(SHOW)); ssh_calls.clear()
+gt(5)
+check("(R7) gpu_telemetry ssh args pinned", len(ssh_calls) == 1 and ssh_calls[0][0] == SHOW and ssh_calls[0][1].startswith("nvidia-smi --query-gpu=")
+      and ssh_calls[0][2] == {"timeout": 15, "max_total": 28}, ssh_calls)
+server._ssh = real_ssh
+# (R2) destroy: destroyed=True only after a re-list shows it gone; ledger destroy vs destroy_failed
+server.DESTROY_CONFIRM_SLEEP_S = 0
+def destroy_world(rc, out, gone_after, base=({"id": 9, "label": "mcp-job"},), relist_fails=False):
+    st = {"destroyed": False, "lists": 0}
+    def fj(*args, timeout=20, **_kw):
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")):
+            st["lists"] += 1
+            if st["destroyed"] and relist_fails: raise RuntimeError("api down")
+            if st["destroyed"] and gone_after: return [i for i in base if not _sr_same(i)]
+            return list(base)
+        raise AssertionError(args)
+    def fr(args, timeout=20):
+        run_calls.append(list(args)); st["destroyed"] = True
+        return _sp.CompletedProcess(args, rc, out, "" if rc == 0 else out)
+    server._vastai_json = fj; server._run = fr; run_calls.clear(); open(server.LEDGER, "w").close()
+    return st
+def _sr_same(i):
+    try: return int(i.get("id")) == 9
+    except Exception: return False
+def ledger(): return [json.loads(l) for l in open(server.LEDGER)]
+destroy_world(0, "failed: 401 unauthorized", gone_after=False)
+o = dst(9); L = ledger()
+check("(R2) CLI rc 0 with error text, still listed -> destroyed False", o.get("destroyed") is False and "still listed" in o.get("reason", ""), o)
+check("(R2) ... ledger has destroy_failed with the reason, no destroy", [x["event"] for x in L] == ["destroy_failed"] and "still listed" in L[0]["reason"], L)
+destroy_world(0, "destroying instance 9", gone_after=True)
+o = dst(9); L = ledger()
+check("(R2) CLI rc 0 and gone on re-list -> destroyed True, ledger destroy", o.get("destroyed") is True and [x["event"] for x in L] == ["destroy"], (o, L))
+for rc in (1, 124, 125):
+    destroy_world(rc, "boom", gone_after=False)
+    o = dst(9); L = ledger()
+    check(f"(R2) CLI rc {rc} -> destroyed False, ledger destroy_failed", o.get("destroyed") is False and [x["event"] for x in L] == ["destroy_failed"]
+          and f"exit {rc}" in L[0]["reason"], (o, L))
+destroy_world(0, "ok", gone_after=True, relist_fails=True)
+o = dst(9); L = ledger()
+check("(R2) re-list fails -> unconfirmed, destroyed False, destroy_failed", o.get("destroyed") is False and "confirm" in o.get("reason", "")
+      and [x["event"] for x in L] == ["destroy_failed"], (o, L))
+# re-list fails once, then still listed -> the reason is the last one seen
+st = {"destroyed": False, "n": 0}
+def fj_flaky(*args, timeout=20, **_kw):
+    if args[:2] in (("show", "instances-v1"), ("show", "instances")):
+        if st["destroyed"]:
+            st["n"] += 1
+            if st["n"] <= 2: raise RuntimeError("api down")  # both CLI forms of the first re-list
+        return [{"id": 9, "label": "mcp-job"}]
+    raise AssertionError(args)
+server._vastai_json = fj_flaky
+server._run = lambda args, timeout=20: st.update(destroyed=True) or _sp.CompletedProcess(args, 0, "ok", "")
+open(server.LEDGER, "w").close()
+o = dst(9)
+check("(R2) re-list fails then still listed -> reason 'still listed'", o.get("destroyed") is False and o.get("reason") == "still listed after destroy", o)
+# (R4) malformed list entries are skipped, not fatal
+bad_entries = ({"id": None}, {"id": "abc"}, {}, {"id": [1]}, "junk", None, {"id": 9, "label": "mcp-job"})
+destroy_world(0, "ok", gone_after=True, base=bad_entries)
+try:
+    o = dst(9); ok = o.get("destroyed") is True and run_calls == [["destroy", "instance", "9", "-y"]]
+except Exception as e:
+    o, ok = repr(e), False
+check("(R4) malformed list entries skipped, managed instance destroyed", ok, o)
+destroy_world(0, "ok", gone_after=True, base=({"id": None}, {"id": "abc"}))
+try:
+    o = dst(9); ok = o.get("destroyed") is False and "not found" in o.get("reason", "") and not run_calls
+except Exception as e:
+    o, ok = repr(e), False
+check("(R4) only malformed entries -> not found, no CLI destroy", ok, o)
+server._run = real_run
+# (R5) pytorch dropped (also in the (20) refusal list above)
+check("(R5) ALLOWED_IMAGES is exactly the base image", server.ALLOWED_IMAGES == ("vastai/base-image:@vastai-automatic-tag",), server.ALLOWED_IMAGES)
+# (R6) LABEL_PREFIX is fixed: an env value does not change it
+out = subprocess.run([sys.executable, "-c", "import server; print(server.LABEL_PREFIX)"], capture_output=True, text=True,
+                     cwd=os.path.dirname(os.path.abspath(__file__)), env={**os.environ, "VASTAI_MCP_LABEL_PREFIX": "j"})
+check("(R6) VASTAI_MCP_LABEL_PREFIX env is ignored, prefix stays mcp-", out.returncode == 0 and out.stdout.strip() == "mcp-", out.stdout + out.stderr[-200:])
+check("(R6) no env read for the prefix in server.py", "VASTAI_MCP_LABEL_PREFIX" not in src)
+# (9) the timer is not called a money safety in the create result
+check("(9) create result auto_destruct says the timer does not stop the container",
+      "does not stop the container" in getattr(server, "TIMER_NOTE", "") and "money safety" not in inspect.getsource(create).split('"""')[-1])
 
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

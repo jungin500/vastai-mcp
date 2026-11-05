@@ -23,3 +23,16 @@
   (the last is OVER the cap and would be refused). With `verified=any` a 0.2327 offer appears.
 - Lesson: compare prices only at the disk size you will rent; the storage share decides a cap edge.
 - `verified=true` hides unverified datacenter hosts; `search_offers(verified=False)` includes them.
+
+## 2026-11-05 — A "money safety" that was never measured, and an exit 0 that was not success
+- **Failure 1:** the self-stop timer (`kill -9 1` in onstart) was documented as the money safety in the
+  create result, docstrings, README and MCP-DESIGN.md, with only an "[UNVERIFIED]" footnote. A local Docker
+  test (Agentic-Engineering `openspec/changes/open-items-gpu-window/evidence/stop-timer-docker-test.md`)
+  showed the container keeps running in all three PID 1 shapes: SIGKILL from inside a PID namespace is
+  dropped for PID 1, and `kill` still returns 0.
+- **Failure 2:** `destroy_instance` returned `destroyed: true` for a CLI exit 0 whose output was
+  `failed: 401 unauthorized` (review probe, 197176d), and wrote a ledger `destroy` line even for exit 1/124/125.
+- **Generalises to:** never name a mechanism a safety in a user-facing field until a run proves it; an
+  "[UNVERIFIED]" note does not travel with the field. Confirm a destructive action by reading the state back
+  (re-list), not by the tool's exit code, and write the ledger from the confirmed state.
+

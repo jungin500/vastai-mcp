@@ -28,8 +28,12 @@ from pathlib import Path
 from fastmcp import FastMCP
 
 # ---- config (override via environment) ----
-LABEL_PREFIX = os.environ.get("VASTAI_MCP_LABEL_PREFIX", "mcp-")
+# Fixed in code, no env override (the docs say none exists). The label is the whole identity:
+# an instance named "mcp-..." by hand on the Vast.ai website also counts as tool-rented.
+LABEL_PREFIX = "mcp-"
 BUILTIN_MAX_LIFETIME_MIN = 180
+TIMER_NOTE = ("a timer is set, but a Docker test on 2026-11-05 showed it does not stop the "
+              "container; destroy by hand")
 
 
 def _env_num(name, default, cast):
@@ -65,7 +69,8 @@ def _is_num(v):
 
 def _valid_lifetime(v):
     """A lifetime is valid only as a real int in 1..1440 (bool excluded). 0 / negative /
-    non-numeric must NEVER disable the self-destruct timer."""
+    non-numeric must NEVER disable the self-stop timer (which is measured ineffective, see
+    _build_onstart; the range check stays)."""
     return _is_int(v) and 1 <= v <= 1440
 
 
@@ -77,11 +82,11 @@ LIMIT_SPECS = {
     "max_lifetime_min": (_valid_lifetime, "an integer 1..1440"),
 }
 # Images create_instance may launch (JungIn LNTQ-00020, "Allowed-image list"). Exact strings,
-# bash-capable Vast images only. Kept in code on purpose: JungIn edits this list; no env var,
+# known bash-capable images only: an image goes on the list only after a recorded run shows ssh
+# and the onstart working on it. Kept in code on purpose: JungIn edits this list; no env var,
 # config file or tool argument can extend it. The default image must be on it.
 ALLOWED_IMAGES = (
-    "vastai/base-image:@vastai-automatic-tag",  # the default; run in the 2026 experiment (AGENTS.md §4)
-    "vastai/pytorch:@vastai-automatic-tag",     # Vast's PyTorch image on the same base (AGENTS.md §4)
+    "vastai/base-image:@vastai-automatic-tag",  # the default; run in our test (AGENTS.md §4, tagged [E])
 )
 BUILTIN_DEFAULT_IMAGE = ALLOWED_IMAGES[0]
 # An env override is allowed but still has to be on ALLOWED_IMAGES, or every create is refused.
@@ -106,6 +111,10 @@ LOCK_PATH = Path(os.environ.get(
     str(Path(__file__).resolve().parent.parent / "state" / ".create.lock"),
 ))
 LOCK_TIMEOUT_S = 10.0
+# destroy_instance re-lists up to this many times to confirm the instance is gone.
+DESTROY_CONFIRM_TRIES = 3
+DESTROY_CONFIRM_SLEEP_S = 2.0
+DESTROY_CONFIRM_BUDGET_S = 40.0
 
 mcp = FastMCP("vastai")
 
@@ -282,6 +291,28 @@ def _unmanaged_refusal(instance_id, label, tool):
                       "No override exists (JungIn LNTQ-00019..21)."}
 
 
+def _managed_instance(instance_id, tool, timeout=8):
+    """ONE `show instance`, then the label gate. Returns (instance dict, None) or
+    (None, error/refusal dict). A lookup that fails or is not a dict refuses cleanly."""
+    try:
+        d = _vastai_json("show", "instance", str(instance_id), timeout=timeout)
+    except Exception:
+        return None, {"error": "instance not found"}
+    if not isinstance(d, dict):
+        return None, {"error": "instance not found", "detail": "unexpected `show instance` result"}
+    if not _is_managed(d.get("label")):
+        return None, _unmanaged_refusal(instance_id, d.get("label"), tool)
+    return d, None
+
+
+def _same_id(entry, instance_id):
+    """True if a list entry carries this id. A missing or non-numeric id is no match."""
+    try:
+        return isinstance(entry, dict) and int(entry.get("id")) == int(instance_id)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _ssh_endpoint(inst):
     host, port = inst.get("public_ipaddr"), inst.get("direct_port_start")
     if host and port and port != -1:
@@ -369,17 +400,18 @@ def _ssh(inst, command, timeout=30, retries=6, delay=4, max_total=SSH_CALL_BUDGE
 
 
 def _build_onstart(max_lifetime_minutes=None):
-    """Build the instance onstart script (key fix + money-safety self-destruct).
+    """Build the instance onstart script (key fix + self-stop timer).
 
     (1) Reliable SSH: Vast injects the account key into /root/.ssh/authorized_keys
     but often owns the file as a non-root uid with no trailing newline -> sshd
     StrictModes ignores it ("Permission denied (publickey)"). We append our key
     (newline-safe) and chown root:root + chmod 600 so sshd accepts it.
 
-    (2) Money-safety self-destruct: a detached timer halts the container after
-    max_lifetime_minutes so a disconnected/dead client OR server cannot leave GPU
-    billing running. Killing PID 1 exits the container -> 'exited' -> GPU billing
-    stops. [UNVERIFIED halt mechanism — pending a live test once a slot is free.]
+    (2) Self-stop timer: a detached timer runs `kill -9 1` after max_lifetime_minutes.
+    It is NOT a money safety: a Docker test on 2026-11-05 showed it does not stop the
+    container (SIGKILL from inside a PID namespace is ignored by PID 1; Agentic-Engineering
+    openspec/changes/open-items-gpu-window/evidence/stop-timer-docker-test.md). Destroy by
+    hand. The timer is kept until JungIn decides (LNTQ-00016).
 
     (3) Disable Vast's auto-tmux (touch ~/.no_auto_tmux): Vast wraps SSH logins in a
     tmux session that needs a TTY, which makes non-interactive run_remote/gpu_telemetry
@@ -553,7 +585,11 @@ def instance_details(instance_id: int) -> dict:
 def get_logs(instance_id: int, tail: int = 100) -> dict:
     """Container / onstart logs — only available once the instance is RUNNING. While
     it's still coming up, use creation_status() (vastai logs errors before the
-    container starts)."""
+    container starts). Only for instances this tool rented (label prefix "mcp-"); logs
+    can hold secrets, so any other instance is refused."""
+    d, err = _managed_instance(instance_id, "get_logs")
+    if err:
+        return err
     proc = _run(["logs", str(instance_id), "--tail", str(tail)])
     if proc.returncode != 0 or "Traceback (most recent call last)" in (proc.stderr or ""):
         return {"instance_id": instance_id, "logs": None,
@@ -601,12 +637,9 @@ def gpu_telemetry(instance_id: int) -> dict:
     Uses SSH with your key because vastai's own `execute` is broken.
     Only for instances this tool rented (label prefix); any other instance is refused.
     """
-    try:
-        d = _vastai_json("show", "instance", str(instance_id), timeout=8)
-    except Exception:
-        return {"error": "instance not found"}
-    if not _is_managed(d.get("label")):
-        return _unmanaged_refusal(instance_id, d.get("label"), "gpu_telemetry")
+    d, err = _managed_instance(instance_id, "gpu_telemetry")
+    if err:
+        return err
     status = str(d.get("actual_status"))
     if status != "running":
         if status == "loading":
@@ -650,12 +683,9 @@ def run_remote(instance_id: int, command: str, timeout_seconds: int = 30) -> dic
     instance is refused, with no override (JungIn LNTQ-00019).
     """
     t0 = time.time()
-    try:
-        d = _vastai_json("show", "instance", str(instance_id), timeout=8)
-    except Exception:
-        return {"error": "instance not found"}
-    if not _is_managed(d.get("label")):
-        return _unmanaged_refusal(instance_id, d.get("label"), "run_remote")
+    d, err = _managed_instance(instance_id, "run_remote")
+    if err:
+        return err
     actual_status = str(d.get("actual_status"))
     if actual_status != "running":
         return {"error": "instance not running", "status": d.get("actual_status"),
@@ -681,16 +711,16 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     if it would exceed max concurrent instances, the max $/hr per instance, or drop
     projected runway below the minimum.
 
-    MONEY SAFETY: a self-destruct timer is baked into onstart so the instance halts
-    itself after max_lifetime_minutes even if this client/server disconnects. It
-    cannot be disabled: accepted range is 1..max_lifetime_min from the limits file
-    (None = that configured value); anything else is refused. disk_gb must be an int 1..500.
+    SELF-STOP TIMER (NOT a money safety): a timer (`kill -9 1` after max_lifetime_minutes)
+    is set in onstart, but a Docker test on 2026-11-05 showed it does not stop the container;
+    destroy by hand with destroy_instance. Accepted range is 1..max_lifetime_min from the
+    limits file (None = that configured value); anything else is refused. disk_gb must be an int 1..500.
     The price must come from the API (search cache or id lookup); the caller cannot state it.
     image: None = the default image; otherwise it must be one of the allowed images
     (ALLOWED_IMAGES in server.py, edited by JungIn only); any other image is refused.
     Every instance the API lists counts toward max_concurrent. A create lock serialises
-    the check-and-create so parallel calls cannot overshoot the cap. Invalid limits refuse. After this, poll with wait_for_running(). [UNVERIFIED: the kill-PID-1
-    halt is not yet confirmed on a live instance — do not rely on it as the sole safety]
+    the check-and-create so parallel calls cannot overshoot the cap. Invalid limits refuse.
+    After this, poll with wait_for_running().
     """
     lim = _limits()
     bad = _limit_problems(lim)
@@ -785,7 +815,7 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
             "gpu": offer.get("gpu_name"), "price_per_hour": dph,
             "gpu_per_hour": round(base, 4), "storage_per_hour": round(storage_hr, 4),
             "label": full_label, "max_lifetime_minutes": max_lifetime_minutes,
-            "auto_destruct": f"self-halts after {max_lifetime_minutes} min (money safety)",
+            "auto_destruct": f"{TIMER_NOTE} (timer: {max_lifetime_minutes} min)",
             "next": "poll with wait_for_running(instance_id)"}
 
 
@@ -840,13 +870,16 @@ def destroy_instance(instance_id: int) -> dict:
 
     Only instances this tool rented (label starts with the server prefix) can be destroyed.
     There is no override (JungIn LNTQ-00021): any other instance is refused; destroy it on
-    the Vast.ai website. The check is label-prefix only (not a ledger lookup).
+    the Vast.ai website. The check is label-prefix only (not a ledger lookup): an instance
+    named "mcp-..." by hand on the website also counts as tool-rented.
+    destroyed=True only after a re-list shows the instance gone; a CLI exit 0 is not enough.
     """
+    t0 = time.time()
     try:
         insts = _instances_list()
     except Exception as e:
         return {"destroyed": False, "error": f"could not list instances: {e}", "hint": "retry"}
-    match = [i for i in insts if int(i.get("id", -1)) == int(instance_id)]
+    match = [i for i in (insts if isinstance(insts, list) else []) if _same_id(i, instance_id)]
     if not match:
         return {"destroyed": False, "reason": f"instance {instance_id} not found in your account"}
     lbl = match[0].get("label")
@@ -855,9 +888,32 @@ def destroy_instance(instance_id: int) -> dict:
                 "reason": f"refused: label {lbl!r} was not created by this tool (prefix '{LABEL_PREFIX}'); "
                           "destroy it on the Vast.ai website"}
     proc = _run(["destroy", "instance", str(instance_id), "-y"])
-    _ledger("destroy", instance_id=instance_id, label=lbl)
-    return {"destroyed": proc.returncode == 0, "instance_id": instance_id, "label": lbl,
-            "output": (proc.stdout or proc.stderr).strip()[:200]}
+    output = (proc.stdout or proc.stderr or "").strip()[:200]
+    reason = None
+    if proc.returncode != 0:
+        reason = f"destroy CLI exit {proc.returncode}"
+    else:
+        # Confirm by re-listing: a CLI exit 0 can carry an error text (e.g. "failed: 401").
+        for attempt in range(DESTROY_CONFIRM_TRIES):
+            try:
+                still = [i for i in _instances_list() if _same_id(i, instance_id)]  # always a list
+                reason = "still listed after destroy"
+            except Exception as e:
+                reason = f"could not re-list to confirm: {e}"
+                still = None
+            if still == []:
+                reason = None
+                break
+            if attempt < DESTROY_CONFIRM_TRIES - 1:
+                if time.time() - t0 > DESTROY_CONFIRM_BUDGET_S:
+                    break  # stay under the MCP client's ~60 s tool limit; report unconfirmed
+                time.sleep(DESTROY_CONFIRM_SLEEP_S)
+    if reason is None:
+        _ledger("destroy", instance_id=instance_id, label=lbl)
+        return {"destroyed": True, "instance_id": instance_id, "label": lbl, "output": output}
+    _ledger("destroy_failed", instance_id=instance_id, label=lbl, reason=reason, output=output)
+    return {"destroyed": False, "instance_id": instance_id, "label": lbl, "reason": reason,
+            "output": output, "hint": "check list_instances; retry destroy_instance or destroy on the Vast.ai website"}
 
 
 @mcp.tool
