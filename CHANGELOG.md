@@ -4,6 +4,13 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.9.2 — 2026-11-06 — Verifier round 1 fixes
+
+- 🛡️ `destroy_instance` has ONE 50 s wall-clock deadline for the whole call (first list, destroy CLI, re-lists). Each CLI call gets `min(remaining, 10)` s; no re-list starts after the deadline. Unconfirmed: `destroyed: false`, reason "could not confirm within 50 s", `destroy_failed` ledger line. Before, 15 s calls could take 75–80 s (fake-clock tests, new `(R5)` checks).
+- 📝 Correction: the v1.9.1 entry (and AGENTS.md / MCP-DESIGN.md / SELF-HALT-LIVE-TEST.md) described the onstart `kill -9 1` timer as a working self-stop or auto-destroy. That was wrong: the 2026-11-05 Docker test showed it does not stop the container. Wording fixed; the v1.9.1 history below is left as written.
+
+---
+
 ## v1.9.1 — 2026-11-05 — Review round 1 fixes
 
 - 🔒 `get_logs` gets the same label gate as `run_remote`: one `show instance`, then refused unless the label starts with `mcp-` (logs can hold env dumps and tokens).

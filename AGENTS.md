@@ -114,7 +114,7 @@ Key `create instance` flags `[H]`:
 
 **Via the MCP**, `create_instance` accepts only the images in `ALLOWED_IMAGES` (`mcp-server/server.py`, edited by JungIn): today only `vastai/base-image:@vastai-automatic-tag`. The pytorch, vllm and comfy images above are refused.
 
-**Self-stop timer:** the MCP's onstart sets a `kill -9 1` timer, but a timer is set, but a Docker test on 2026-11-05 showed it does not stop the container; destroy by hand (`kill -9 1` from inside a container is ignored by PID 1; Agentic-Engineering `openspec/changes/open-items-gpu-window/evidence/stop-timer-docker-test.md`). Do not count on it.
+**Self-stop timer:** the MCP's onstart sets a `kill -9 1` timer, but a Docker test on 2026-11-05 showed it does not stop the container (`kill -9 1` from inside a container is ignored by PID 1; Agentic-Engineering `openspec/changes/open-items-gpu-window/evidence/stop-timer-docker-test.md`). Destroy by hand; do not count on it.
 
 `nvidia-smi` is available regardless of image (driver is mounted by the host) — our base-image showed driver 580.126.20 / CUDA 13.0. `[E]`
 

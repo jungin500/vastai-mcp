@@ -44,7 +44,7 @@ max_concurrent_instances   # soft cap on simultaneous rentals (no override; Jung
 max_burn_usd_per_hr        # refuse create that pushes total burn above this (no override)
 min_runway_hours           # refuse create if credit/burn < this (no override)
 label_prefix               # fixed "mcp-" in server.py (no override); every tool-rented instance carries it
-deadman_ttl_minutes        # optional auto-destroy per instance
+deadman_ttl_minutes        # optional self-stop timer per instance; it does NOT stop the container (Docker test 2026-11-05), destroy by hand
 require_credit_only        # (planned) refuse to run against a card-billable account
 ```
 On every `create`, recompute `budget_status` first and **fail closed** if a limit is exceeded. A failed API check (instances list, balance) also refuses. There is no override path; every refusal says: limits are set by JungIn in `state/mcp-config.json`; ask the lead.

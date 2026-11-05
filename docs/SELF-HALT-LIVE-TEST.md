@@ -1,5 +1,11 @@
 # Self-halt live test procedure (for JungIn — costs money, tier O)
 
+> **Status (2026-11-06):** the 2026-11-05 Docker test found that the timer does NOT stop the container
+> (`kill -9 1` is ignored by a container's PID 1); evidence:
+> `/Users/jungin500/Projects/Agentic-Engineering/openspec/changes/open-items-gpu-window/evidence/stop-timer-docker-test.md`.
+> A live Vast.ai test is therefore only of interest for an entrypoint-script PID 1 (a different mechanism).
+> The procedure below is kept as written for that case; for the current onstart timer it is not needed.
+
 **Goal:** prove the onstart timer `nohup bash -c 'sleep N; kill -9 1'` (server.py `_build_onstart`)
 stops GPU billing on its own. Unverified so far (instance 58328656 was destroyed at 22 min, before
 its 60-min timer).

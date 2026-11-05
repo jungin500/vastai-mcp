@@ -114,7 +114,12 @@ LOCK_TIMEOUT_S = 10.0
 # destroy_instance re-lists up to this many times to confirm the instance is gone.
 DESTROY_CONFIRM_TRIES = 3
 DESTROY_CONFIRM_SLEEP_S = 2.0
-DESTROY_CONFIRM_BUDGET_S = 40.0
+# One wall-clock deadline for the WHOLE destroy_instance call (first list, destroy CLI, re-lists),
+# so it stays under the MCP client's ~60 s tool limit under any API behaviour.
+DESTROY_DEADLINE_S = 50.0
+DESTROY_CALL_TIMEOUT_S = 10.0
+_now = time.monotonic      # tests replace _now/_sleep with a fake clock
+_sleep = time.sleep
 
 mcp = FastMCP("vastai")
 
@@ -141,7 +146,7 @@ def _run(args, timeout=20):
         return subprocess.CompletedProcess(args, 125, "", f"could not run vastai: {e}")
 
 
-def _vastai_json(*args, timeout=20, retries=2):
+def _vastai_json(*args, timeout=20, retries=2, deadline=None):
     # `retries` = total attempts. Read-only calls keep 2; NON-idempotent calls (create
     # instance) MUST pass retries=1: a timeout can follow a server-side success and a
     # retry would rent a second instance.
@@ -149,13 +154,21 @@ def _vastai_json(*args, timeout=20, retries=2):
     # (timeouts become a non-zero result), so worst case stays under the MCP client's
     # ~60s tool-timeout. Raises RuntimeError on persistent failure — tool callers are
     # wrapped, so it surfaces as a tool error, never an MCP disconnect.
+    # deadline (a _now() value): every attempt gets min(timeout, remaining) and none starts
+    # once it has passed.
     proc = None
     for attempt in range(retries):
-        proc = _run([*args, "--raw"], timeout=timeout)
+        t = timeout
+        if deadline is not None:
+            remaining = deadline - _now()
+            if remaining <= 0:
+                raise RuntimeError(f"`vastai {' '.join(args)}` not run: deadline passed")
+            t = min(timeout, remaining)
+        proc = _run([*args, "--raw"], timeout=t)
         if proc.returncode == 0:
             break
         if attempt < retries - 1:
-            time.sleep(1.5)
+            _sleep(1.5 if deadline is None else max(0.0, min(1.5, deadline - _now())))
             continue
         raise RuntimeError(f"`vastai {' '.join(args)}` failed: {(proc.stderr or proc.stdout).strip()[:400]}")
     txt = proc.stdout.strip()
@@ -164,12 +177,15 @@ def _vastai_json(*args, timeout=20, retries=2):
     return json.loads(txt[min(starts):] if starts else txt, strict=False)
 
 
-def _instances_list():
+def _instances_list(deadline=None):
     last_exc = None
     succeeded = False
     for cmd in (("show", "instances-v1"), ("show", "instances")):
         try:
-            raw = _vastai_json(*cmd)
+            if deadline is None:
+                raw = _vastai_json(*cmd)
+            else:
+                raw = _vastai_json(*cmd, timeout=DESTROY_CALL_TIMEOUT_S, deadline=deadline)
         except Exception as e:
             last_exc = e
             continue
@@ -874,9 +890,9 @@ def destroy_instance(instance_id: int) -> dict:
     named "mcp-..." by hand on the website also counts as tool-rented.
     destroyed=True only after a re-list shows the instance gone; a CLI exit 0 is not enough.
     """
-    t0 = time.time()
+    deadline = _now() + DESTROY_DEADLINE_S
     try:
-        insts = _instances_list()
+        insts = _instances_list(deadline)
     except Exception as e:
         return {"destroyed": False, "error": f"could not list instances: {e}", "hint": "retry"}
     match = [i for i in (insts if isinstance(insts, list) else []) if _same_id(i, instance_id)]
@@ -887,7 +903,11 @@ def destroy_instance(instance_id: int) -> dict:
         return {"destroyed": False, "refused": True,
                 "reason": f"refused: label {lbl!r} was not created by this tool (prefix '{LABEL_PREFIX}'); "
                           "destroy it on the Vast.ai website"}
-    proc = _run(["destroy", "instance", str(instance_id), "-y"])
+    remaining = deadline - _now()
+    if remaining <= 0:
+        return _destroy_failed(instance_id, lbl, f"could not confirm within {DESTROY_DEADLINE_S:g} s", "")
+    proc = _run(["destroy", "instance", str(instance_id), "-y"],
+                timeout=min(remaining, DESTROY_CALL_TIMEOUT_S))
     output = (proc.stdout or proc.stderr or "").strip()[:200]
     reason = None
     if proc.returncode != 0:
@@ -895,8 +915,11 @@ def destroy_instance(instance_id: int) -> dict:
     else:
         # Confirm by re-listing: a CLI exit 0 can carry an error text (e.g. "failed: 401").
         for attempt in range(DESTROY_CONFIRM_TRIES):
+            if deadline - _now() <= 0:
+                reason = f"could not confirm within {DESTROY_DEADLINE_S:g} s"
+                break
             try:
-                still = [i for i in _instances_list() if _same_id(i, instance_id)]  # always a list
+                still = [i for i in _instances_list(deadline) if _same_id(i, instance_id)]  # always a list
                 reason = "still listed after destroy"
             except Exception as e:
                 reason = f"could not re-list to confirm: {e}"
@@ -905,12 +928,18 @@ def destroy_instance(instance_id: int) -> dict:
                 reason = None
                 break
             if attempt < DESTROY_CONFIRM_TRIES - 1:
-                if time.time() - t0 > DESTROY_CONFIRM_BUDGET_S:
-                    break  # stay under the MCP client's ~60 s tool limit; report unconfirmed
-                time.sleep(DESTROY_CONFIRM_SLEEP_S)
+                rem = deadline - _now()
+                if rem <= 0:
+                    reason = f"could not confirm within {DESTROY_DEADLINE_S:g} s"
+                    break
+                _sleep(min(DESTROY_CONFIRM_SLEEP_S, rem))
     if reason is None:
         _ledger("destroy", instance_id=instance_id, label=lbl)
         return {"destroyed": True, "instance_id": instance_id, "label": lbl, "output": output}
+    return _destroy_failed(instance_id, lbl, reason, output)
+
+
+def _destroy_failed(instance_id, lbl, reason, output):
     _ledger("destroy_failed", instance_id=instance_id, label=lbl, reason=reason, output=output)
     return {"destroyed": False, "instance_id": instance_id, "label": lbl, "reason": reason,
             "output": output, "hint": "check list_instances; retry destroy_instance or destroy on the Vast.ai website"}

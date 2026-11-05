@@ -18,6 +18,7 @@ os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
 os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
+_REAL_VASTAI_JSON = server._vastai_json
 _orig_vastai_json = server._vastai_json
 _real_limits = server._limits
 # never touch the real state/ files
@@ -482,6 +483,67 @@ server._run = lambda args, timeout=20: st.update(destroyed=True) or _sp.Complete
 open(server.LEDGER, "w").close()
 o = dst(9)
 check("(R2) re-list fails then still listed -> reason 'still listed'", o.get("destroyed") is False and o.get("reason") == "still listed after destroy", o)
+# (R5, v1.9.2) the WHOLE destroy call stays within 50 s under a slow or hanging API (fake clock)
+clk = {"t": 0.0}
+real_now, real_sleep2 = getattr(server, '_now', time.monotonic), getattr(server, '_sleep', time.sleep)
+server._now = lambda: clk["t"]
+server._sleep = lambda s: clk.__setitem__("t", clk["t"] + s)
+server.DESTROY_CONFIRM_SLEEP_S = 2.0
+def slow_cli(call_s, destroyed_visible=False):
+    """fake `vastai`: every call takes call_s seconds (cut at its timeout -> rc 124)."""
+    st = {"destroyed": False, "n": 0}
+    def fr(args, timeout=20):
+        st["n"] += 1
+        spent = min(call_s, timeout); clk["t"] += spent
+        if call_s > timeout:
+            return _sp.CompletedProcess(args, 124, "", "timed out")
+        if args[0] == "destroy":
+            st["destroyed"] = True
+            return _sp.CompletedProcess(args, 0, "ok", "")
+        body = "[]" if (st["destroyed"] and destroyed_visible) else '[{"id": 9, "label": "mcp-job"}]'
+        return _sp.CompletedProcess(args, 0, body, "")
+    return st, fr
+# restore the real _vastai_json (earlier tests replaced it with fakes)
+server._vastai_json = _REAL_VASTAI_JSON
+for call_s, label in ((15, "15 s calls (cut at 10 s timeout)"), (100, "calls that time out")):
+    clk["t"] = 0.0; st, server._run = slow_cli(call_s); open(server.LEDGER, "w").close()
+    o = dst(9); L = ledger()
+    check(f"(R5) {label}: total <= 50 s", clk["t"] <= 50.0 + 1e-9, clk["t"])
+    check(f"(R5) {label}: first list fails -> destroyed False, no destroy attempted, no ledger line",
+          o.get("destroyed") is False and "could not list" in o.get("error", "") and L == [] and st["n"] <= 4, (o, L, st))
+# slow re-lists after a fine first list + destroy: deadline hit, 'could not confirm within 50 s'
+clk["t"] = 0.0; st = {"destroyed": False}
+def fr_slow_relist(args, timeout=20):
+    if args[0] == "destroy":
+        st["destroyed"] = True; clk["t"] += 1
+        return _sp.CompletedProcess(args, 0, "ok", "")
+    if not st["destroyed"]:
+        clk["t"] += 1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-job"}]', "")
+    clk["t"] += min(15, timeout)
+    return _sp.CompletedProcess(args, 124 if timeout < 15 else 0, "", "timed out") if timeout < 15 else \
+        _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-job"}]', "")
+server._run = fr_slow_relist; open(server.LEDGER, "w").close()
+o = dst(9); L = ledger()
+check("(R5) slow re-lists: total <= 50 s", clk["t"] <= 50.0 + 1e-9, clk["t"])
+check("(R5) slow re-lists: destroyed False, reason names the 50 s, destroy_failed written",
+      o.get("destroyed") is False and [x["event"] for x in L] == ["destroy_failed"], (o, L))
+# deadline already used up before the re-list: the explicit message
+clk["t"] = 0.0; st = {"destroyed": False}
+def fr_burn(args, timeout=20):
+    if args[0] == "destroy":
+        st["destroyed"] = True; clk["t"] = 49.5
+        return _sp.CompletedProcess(args, 0, "ok", "")
+    clk["t"] += 0.1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-job"}]', "")
+server._run = fr_burn; open(server.LEDGER, "w").close()
+o = dst(9)
+check("(R5) deadline passes -> 'could not confirm within 50 s', total <= 50 s",
+      o.get("destroyed") is False and "could not confirm within 50 s" in o.get("reason", "") and clk["t"] <= 50.0, (o, clk["t"]))
+# healthy destroy still confirmed, fast
+clk["t"] = 0.0; st, server._run = slow_cli(1, destroyed_visible=True); open(server.LEDGER, "w").close()
+o = dst(9); L = ledger()
+check("(R5) healthy destroy is confirmed (destroyed True, ledger destroy, < 50 s)",
+      o.get("destroyed") is True and [x["event"] for x in L] == ["destroy"] and clk["t"] < 50.0, (o, L, clk["t"]))
+server._now, server._sleep = real_now, real_sleep2
 # (R4) malformed list entries are skipped, not fatal
 bad_entries = ({"id": None}, {"id": "abc"}, {}, {"id": [1]}, "junk", None, {"id": 9, "label": "mcp-job"})
 destroy_world(0, "ok", gone_after=True, base=bad_entries)
