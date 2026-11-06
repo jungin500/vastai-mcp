@@ -1,6 +1,6 @@
 """In-memory validation of the vastai MCP server (read-only tools; no spend).
 
-Run: uv run --project mcp-server python mcp-server/selftest.py
+Run: VASTAI_MCP_CONSUMER=<master|limenet|hearth> uv run --project mcp-server python mcp-server/selftest.py
 """
 import asyncio
 import json

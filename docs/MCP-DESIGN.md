@@ -40,10 +40,11 @@ Design for a local MCP server that wraps the `vastai` CLI into safe, agent-frien
 
 ## Policy guard (config)
 ```
-max_concurrent_instances   # soft cap on simultaneous rentals (no override; JungIn edits the limits file)
+max_concurrent_instances   # per consumer (v1.11): counts only its own mcp-<consumer>- instances (no override; JungIn edits the limits file)
+account_max_instances      # v1.11.1: whole account, any label, = number of consumers (3); constant in code
 max_burn_usd_per_hr        # refuse create that pushes total burn above this (no override)
-min_runway_hours           # refuse create if credit/burn < this (no override)
-label_prefix               # fixed "mcp-" in server.py (no override); every tool-rented instance carries it
+min_runway_hours           # refuse create if credit / (all active instances' $/h + new offer's $/h) < this (no override)
+label_prefix               # "mcp-<consumer>-" (v1.11; consumer from VASTAI_MCP_CONSUMER = master|limenet|hearth); base "mcp-" fixed in server.py
 deadman_ttl_minutes        # optional self-stop timer per instance; it does NOT stop the container (Docker test 2026-11-05), destroy by hand
 require_credit_only        # (planned) refuse to run against a card-billable account
 ```

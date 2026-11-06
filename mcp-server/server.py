@@ -35,6 +35,11 @@ LABEL_PREFIX = "mcp-"
 # every consumer has its own slot, prefix f"mcp-{consumer}-". Identity from VASTAI_MCP_CONSUMER,
 # read on every call; missing/unknown = fail closed for every tool that creates or acts on an instance.
 CONSUMERS = ("master", "limenet", "hearth")
+# v1.11.1: the owner match is exact (no whitespace/newline); anything else is legacy or foreign.
+_OWNER_RE = re.compile(r"mcp-(" + "|".join(CONSUMERS) + r")-[A-Za-z0-9._-]+")
+# v1.11.1 account-wide ceiling: total active instances on the account, ANY label (unlabelled, website,
+# legacy mcp-<x>), never exceed the number of known consumers. A constant, not configurable.
+ACCOUNT_MAX_INSTANCES = len(CONSUMERS)
 BUILTIN_MAX_LIFETIME_MIN = 180
 TIMER_NOTE = ("a timer is set, but a Docker test on 2026-11-05 showed it does not stop the "
               "container; destroy by hand")
@@ -327,10 +332,19 @@ def _owner(label):
     """The consumer whose prefix the label carries, or None (unprefixed, foreign or legacy mcp-<x>)."""
     if not _is_managed(label):
         return None
-    for c in CONSUMERS:
-        if label.startswith(_own_prefix(c)):
-            return c
-    return None
+    m = _OWNER_RE.fullmatch(label)
+    return m.group(1) if m else None
+
+
+def _is_own(label):
+    """True only for this server's valid consumer and a label it strictly owns."""
+    me, why = _consumer()
+    return why is None and _owner(label) == me
+
+
+def _redacted_note():
+    return ("connection details removed: this instance is not this consumer's own "
+            "(or VASTAI_MCP_CONSUMER is not set)")
 
 
 def _not_own_refusal(instance_id, label, tool, me):
@@ -623,7 +637,7 @@ def list_instances() -> list[dict]:
             "gpu_util_pct": _pct(i.get("gpu_util")), "cpu_util_pct": _pct(i.get("cpu_util")),
             "ram_used_pct": _pct(i.get("mem_usage")), "disk_used_pct": _pct(i.get("disk_usage")),
             "label": i.get("label"), "owner": _owner(i.get("label")),
-            "ssh": (f"{host}:{port}" if host else None),
+            "ssh": (f"{host}:{port}" if host and _is_own(i.get("label")) else None),
         })
     return out
 
@@ -636,7 +650,10 @@ def instance_details(instance_id: int) -> dict:
     except Exception:
         return {"instance_id": instance_id, "found": False,
                 "error": "not found or not accessible"}
-    return {
+    if not isinstance(d, dict):
+        return {"instance_id": instance_id, "found": False, "error": "not found or not accessible"}
+    own = _is_own(d.get("label"))
+    out = {
         "instance_id": d.get("id"), "found": True, "status": d.get("actual_status"), "gpu": d.get("gpu_name"),
         "num_gpus": d.get("num_gpus"), "price_per_hour": round(float(d.get("dph_total") or 0), 4),
         "gpu_util_pct": _pct(d.get("gpu_util")), "cpu_cores_effective": d.get("cpu_cores_effective"),
@@ -644,8 +661,12 @@ def instance_details(instance_id: int) -> dict:
         "ssh_direct": (f"{d.get('public_ipaddr')}:{d.get('direct_port_start')}"
                        if d.get("direct_port_start", -1) not in (-1, None) else None),
         "ssh_proxy": (f"{d.get('ssh_host')}:{d.get('ssh_port')}" if d.get("ssh_host") else None),
-        "label": d.get("label"), "image": d.get("image_uuid"),
+        "label": d.get("label"), "owner": _owner(d.get("label")), "image": d.get("image_uuid"),
     }
+    if not own:  # v1.11.1: status stays visible; endpoints are this consumer's only
+        out["ssh_direct"] = out["ssh_proxy"] = None
+        out["redacted"] = _redacted_note()
+    return out
 
 
 @mcp.tool
@@ -690,9 +711,13 @@ def creation_status(instance_id: int) -> dict:
              else "pulling image / building" if actual == "loading"
              else "scheduling" if actual in (None, "created")
              else str(actual))
-    return {"instance_id": instance_id, "actual_status": actual, "phase": phase,
-            "progress": d.get("status_msg"), "intended_status": d.get("intended_status"),
-            "elapsed_seconds": elapsed, "ready": actual == "running"}
+    out = {"instance_id": instance_id, "actual_status": actual, "phase": phase,
+           "progress": d.get("status_msg"), "intended_status": d.get("intended_status"),
+           "elapsed_seconds": elapsed, "ready": actual == "running"}
+    if not _is_own(d.get("label")):  # status_msg can carry urls/ports
+        out["progress"] = None
+        out["redacted"] = _redacted_note()
+    return out
 
 
 # ---- tools: telemetry over SSH (vastai execute is broken) ----
@@ -793,6 +818,9 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     me, why = _consumer()
     if why:
         return _consumer_refusal(why)
+    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", label):
+        # v1.11.1: the full label must match the strict owner pattern, or the slot would not count it
+        return {"refused": True, "reason": f"label {label!r} must be 1+ characters of A-Z a-z 0-9 . _ - only"}
     lim = _limits()
     bad = _limit_problems(lim)
     if bad:
@@ -850,15 +878,30 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         if len(active) >= lim["max_concurrent"]:
             return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached for consumer "
                     f"'{me}' ({len(active)} '{own}' instances listed, any status). " + _limits_note()}
-        # --- runway guard ---
+        # --- account-wide ceiling (v1.11.1): ANY label counts, whatever its status ---
+        everyone = [i for i in listed if isinstance(i, dict)]
+        if len(everyone) >= ACCOUNT_MAX_INSTANCES:
+            return {"refused": True, "reason": f"account-wide ceiling reached: {len(everyone)} instances on the "
+                    f"account (any label, any status) >= {ACCOUNT_MAX_INSTANCES} (one per known consumer; "
+                    "a constant in code). Unlabelled, website-rented and legacy mcp-<x> instances count too. "
+                    + _limits_note()}
+        # --- runway guard (v1.11.1): credit over the burn of EVERY active instance plus this one ---
+        try:
+            burn = dph + sum(float(i.get("dph_total") or 0) for i in everyone)
+        except (TypeError, ValueError):
+            return {"refused": True, "reason": "could not read the price of a listed instance",
+                    "hint": "the runway check cannot be skipped"}
         try:
             credit = float(_vastai_json("show", "user").get("credit") or 0)
         except Exception:
             return {"refused": True, "reason": "could not verify balance (API error)",
                     "hint": "retry later; the check cannot be skipped"}
-        if not math.isfinite(credit) or credit / dph < lim["min_runway_hours"]:
-            return {"refused": True, "reason": f"projected runway {round(credit / dph, 2) if math.isfinite(credit) else credit}h is below the "
-                    f"{lim['min_runway_hours']}h minimum. " + _limits_note()}
+        if not math.isfinite(credit) or not math.isfinite(burn) or burn <= 0 \
+                or credit / burn < lim["min_runway_hours"]:
+            rw = round(credit / burn, 2) if math.isfinite(credit) and math.isfinite(burn) and burn > 0 else credit
+            return {"refused": True, "reason": f"projected runway {rw}h (credit ${credit} over ${round(burn, 4)}/h "
+                    f"account-wide incl. this offer) is below the {lim['min_runway_hours']}h minimum. "
+                    + _limits_note()}
         create_args = ["create", "instance", str(offer_id), "--image", use_image,
                        "--disk", str(disk_gb), "--ssh", "--direct", "--cancel-unavail", "--label", full_label]
         onstart = _build_onstart(max_lifetime_minutes)
@@ -917,7 +960,10 @@ def wait_for_running(instance_id: int, timeout_seconds: int = 30) -> dict:
             time.sleep(8)
             continue
         consecutive_failures = 0
-        last_status, last_msg = d.get("actual_status"), d.get("status_msg")
+        if not isinstance(d, dict):
+            d = {}
+        last_status = d.get("actual_status")
+        last_msg = d.get("status_msg") if _is_own(d.get("label")) else None  # v1.11.1 redaction
         if last_status == "loading":
             saw_loading = True
         if last_status == "running":
@@ -1033,6 +1079,10 @@ def get_limits() -> dict:
     if why:
         lim["consumer_problem"] = why
     lim["max_concurrent_scope"] = "per consumer (own mcp-<consumer>- instances only)"
+    lim["account_max_instances"] = ACCOUNT_MAX_INSTANCES
+    lim["account_max_instances_scope"] = ("whole account, any label (one per known consumer; constant in code, "
+                                          "not configurable)")
+    lim["min_runway_scope"] = "credit / (sum of every active instance's $/h + the new offer's $/h)"
     lim["config_file"] = str(CONFIG_PATH)
     return lim
 

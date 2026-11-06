@@ -599,7 +599,8 @@ for c in ("master", "limenet", "hearth"):
     seen_args = []
     def fjc(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")):
-            return [{"id": 1, "label": f"mcp-{o}-x"} for o in ("master", "limenet", "hearth") if o != c] + [{"id": 2, "label": "mcp-legacy"}, {"id": 3, "label": "job"}]
+            # v1.11.1: two others (under the account-wide ceiling of 3): another consumer's and a legacy one
+            return [{"id": 1, "label": f"mcp-{o}-x"} for o in ("master", "limenet", "hearth") if o != c][:1] + [{"id": 2, "label": "mcp-legacy"}]
         if args[:2] == ("show", "user"): return {"credit": 100}
         if args[0] == "create": seen_args.append(args); return {"success": True, "new_contract": 77}
         raise AssertionError(args)
@@ -648,6 +649,61 @@ for c in (None, "limenet"):
     with_consumer(c)
     rows = li_fn()
     check(f"(S6) list_instances (consumer {c}) lists all, owner per row", [x["owner"] for x in rows] == ["master", "hearth", None, None, None], rows)
+with_consumer("master")
+
+# ---- v1.11.1 (review round 1) ----
+def acct(listed, credit=100, dph=0.2):
+    made = []
+    server._OFFER_CACHE.clear(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": dph, "storage_cost": 0, "gpu_name": "X"}
+    def fj(*args, timeout=20, **_kw):
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [dict(x) for x in listed]
+        if args[:2] == ("show", "user"): return {"credit": credit}
+        if args[0] == "create": made.append(args); return {"success": True, "new_contract": 88}
+        raise AssertionError(args)
+    server._vastai_json = fj; open(server.LEDGER, "w").close()
+    return made
+with_consumer("hearth")
+# (S7) A: account-wide ceiling, any label counts
+made = acct([{"id": 1}, {"id": 2, "label": "job"}, {"id": 3, "label": "mcp-x", "actual_status": "exited"}])
+o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+check("(S7) A: 3 unlabelled/website/legacy instances fill the account ceiling; create refused",
+      o.get("refused") and "account-wide ceiling" in o["reason"] and not made, o)
+g = gl_fn(); check("(S7) A: get_limits names account_max_instances = 3 (constant)",
+                   g.get("account_max_instances") == 3 == server.ACCOUNT_MAX_INSTANCES, g)
+# (S8) B: account-wide runway
+made = acct([{"id": 1, "label": "mcp-master-a", "dph_total": 0.30}, {"id": 2, "label": "mcp-limenet-b", "dph_total": 0.30}],
+            credit=0.50, dph=0.30)
+o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+check("(S8) B: $0.50 credit, two others at $0.30/h, new $0.30/h -> refused on runway", o.get("refused") and "runway" in o["reason"] and not made, o)
+made = acct([{"id": 1, "label": "mcp-master-a", "dph_total": 0.30}, {"id": 2, "label": "mcp-limenet-b", "dph_total": 0.30}],
+            credit=1.00, dph=0.30)
+o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+check("(S8) B: $1.00 credit over $0.90/h account-wide passes (>= 1 h)", o.get("created") is True and made, o)
+# (S9) C: read-only tools redact other consumers' endpoints
+det, cst, wfr = tool("instance_details"), tool("creation_status"), tool("wait_for_running")
+SECRET = {"public_ipaddr": "1.2.3.4", "direct_port_start": 40022, "ssh_host": "ssh9.vast.ai", "ssh_port": 1234,
+          "actual_status": "running", "status_msg": "success, running http://1.2.3.4:8080/?token=abc"}
+def show(label):
+    server._vastai_json = lambda *a, timeout=20, **_kw: ([dict(SECRET, id=5, label=label)] if a[1].startswith("instances")
+                                                          else dict(SECRET, id=5, label=label))
+for c, lbl, own in (("hearth", "mcp-master-a", False), ("hearth", "mcp-x", False), ("hearth", "job", False),
+                    (None, "mcp-hearth-a", False), ("hearth", "mcp-hearth-a", True)):
+    with_consumer(c); show(lbl)
+    outs = {"details": det(5), "creation": cst(5), "wait": wfr(5, 5), "list": li_fn()}
+    blob = json.dumps(outs)
+    leaked = any(x in blob for x in ("1.2.3.4", "ssh9.vast.ai", "40022", "token=abc"))
+    status_ok = outs["details"]["status"] == "running" and outs["creation"]["ready"] and outs["wait"]["ready"] and len(outs["list"]) == 1
+    check(f"(S9) C: consumer {c} on {lbl!r}: status visible, endpoints {'shown' if own else 'redacted'}",
+          status_ok and leaked == own and (own or outs["details"].get("redacted")), outs)
+with_consumer("hearth")
+# (S10) D: strict owner match
+for lbl in ("mcp-hearth-job\n", "mcp-hearth-a b", "mcp-hearth-", "mcp-hearthx-a", " mcp-hearth-a", "mcp-hearth-a\t"):
+    check(f"(S10) D: {lbl!r} has no owner", server._owner(lbl) is None, server._owner(lbl))
+check("(S10) D: mcp-hearth-a.b_c-1 owned by hearth", server._owner("mcp-hearth-a.b_c-1") == "hearth")
+made = acct([])
+for bad in ("a b", "x\n", ""):
+    o = create(offer_id=7, disk_gb=10, label=bad, max_lifetime_minutes=30)
+    check(f"(S10) D: create label {bad!r} refused (would escape the slot count)", o.get("refused") and "label" in o["reason"] and not made, o)
 with_consumer("master")
 
 print("FAILED" if fails else "ALL PASS", fails)

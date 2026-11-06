@@ -12,6 +12,7 @@ os.environ["VASTAI_WATCHDOG_LOCK"] = str(d / ".watchdog.lock")
 os.environ["VASTAI_WATCHDOG_STATE"] = str(d / "wstate")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server, watchdog  # noqa: E402
+_REAL_LIST, _REAL_WD_DESTROY = server._instances_list, server.watchdog_destroy
 
 def _no_api(*a, **k): raise AssertionError("real API reached")
 server._run = _no_api; server._vastai_json = _no_api
@@ -202,6 +203,27 @@ check("F1 vastai not on PATH: exit 2, watchdog_failed, heartbeat failed", rc == 
 # finding 6/7: invalid config logged
 c = setup([inst(44, "mcp-z", 5)], [], cfg={"max_lifetime_min": "x"})
 go(); check("F7 invalid config logged with the 180 fallback", "config invalid" in LOG() and "using 180" in LOG(), LOG())
+
+# v1.11.1 E: end to end through the REAL server.watchdog_destroy; only the CLI layer (_vastai_json/_run) is mocked
+import subprocess
+for lbl in ("mcp-limenet-job", "mcp-legacy"):
+    setup([], [cre(51, 60)])
+    server._instances_list, server.watchdog_destroy = _REAL_LIST, _REAL_WD_DESTROY
+    state = {"present": True}; cli = []
+    def fj(*a, **k):
+        if a[:1] == ("show",) and a[1].startswith("instances"):
+            return [inst(51, lbl, 61)] if state["present"] else []
+        raise AssertionError(a)
+    def fr(args, timeout=20):
+        cli.append(list(args))
+        if args[:2] == ["destroy", "instance"]: state["present"] = False
+        return subprocess.CompletedProcess(args, 0, "destroying instance 51.", "")
+    server._vastai_json, server._run = fj, fr
+    rc, _ = go()
+    check(f"E real watchdog_destroy destroys {lbl} past its lifetime via the CLI, confirmed by re-list",
+          rc == 0 and cli == [["destroy", "instance", "51", "-y"]] and "destroy" in ledger_events() and not state["present"],
+          (rc, cli, ledger_events()))
+server._vastai_json = server._run = _no_api
 
 print(f"\n{'ALL PASS' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

@@ -4,6 +4,16 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.11.1 — 2026-11-06 — slot review round 1
+
+- 🧱 Account-wide ceiling: `create_instance` refuses when the account already lists `ACCOUNT_MAX_INSTANCES` (= number of consumers, 3) instances of any label or status, so unlabelled, website-rented and legacy `mcp-<x>` instances can no longer bill beside three slots. Constant in code; `get_limits` reports `account_max_instances`. The per-consumer slot (`max_concurrent` 1, own prefix) stays.
+- ⏳ Runway is account-wide: credit / (sum of `dph_total` of every listed instance + the new offer's $/h) >= `min_runway_hours` ($0.50 credit, two others at $0.30/h, new $0.30/h is refused).
+- 🙈 `instance_details`, `creation_status`, `wait_for_running` and `list_instances` keep status for every instance but drop SSH endpoints / public IP / ports and the progress message (can carry urls, tokens) for any instance not this consumer's own; with no consumer, for all. Chosen over refusing so status and listing keep working.
+- 🎯 Owner match is exact (`^mcp-(master|limenet|hearth)-[A-Za-z0-9._-]+$`, no whitespace/newline); `create_instance` refuses a label outside `[A-Za-z0-9._-]+`, which would otherwise escape its own slot count.
+- 🧪 `test_offline.py` 245 checks (S7–S10 new; 14 of them fail on v1.11), `test_watchdog.py` 55 (E: the real `watchdog_destroy` path with only the CLI layer mocked).
+- 📝 Docs: `-e VASTAI_MCP_CONSUMER=<consumer>` in the README example, `e2e/mcp.json`, selftest/smoke run lines; MCP-DESIGN guard table; AGENTS.md; README states the watchdog is installed (launchd `dev.dailylime.vastai-watchdog`) and is the only path that destroys legacy `mcp-<x>`.
+- ⚠️ Known limit: the consumer identity is self-asserted through `VASTAI_MCP_CONSUMER` and the Vast API key is shared, so a lane could claim another lane's slot. The account-wide ceiling and runway bound the damage.
+
 ## v1.11 — 2026-11-06 — one slot per consumer
 
 JungIn D4 (Hearth session): "rental slot is not single. We use our own slot. with name it mustbe separated". AEMQ-00031 (Master session): "1 slot each, 0.45 $/h (Recommended)".
