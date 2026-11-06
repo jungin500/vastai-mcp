@@ -706,5 +706,51 @@ for bad in ("a b", "x\n", ""):
     check(f"(S10) D: create label {bad!r} refused (would escape the slot count)", o.get("refused") and "label" in o["reason"] and not made, o)
 with_consumer("master")
 
+# ---- v1.11.2 (review round 2) ----
+with_consumer("hearth")
+# (R1) B1/B2: a missing, null, bad or negative dph_total counts at max_dph (0.45) in the burn sum
+for nm, bad in (("missing", {}), ("null", {"dph_total": None}), ("string", {"dph_total": "abc"}),
+                ("nan", {"dph_total": float("nan")}), ("negative", {"dph_total": -5}), ("inf", {"dph_total": float("inf")})):
+    made = acct([dict({"id": 1, "label": "mcp-master-a"}, **bad), dict({"id": 2, "label": "mcp-limenet-b"}, **bad)],
+                credit=0.35, dph=0.30)
+    o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+    check(f"(R1) B: two instances with {nm} dph_total, $0.35 credit, $0.30 offer -> refused on runway",
+          o.get("refused") and "runway" in o["reason"] and not made, o)
+# B2: a negative price must not cancel a real one (old sum: -0.20 + 0.10 + 0.30 = 0.20 -> 1.75 h, created)
+made = acct([{"id": 1, "label": "mcp-master-a", "dph_total": -0.20}, {"id": 2, "label": "mcp-limenet-b", "dph_total": 0.10}],
+            credit=0.35, dph=0.30)
+o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+check("(R1) B2: -0.20 and 0.10 listed, $0.35 credit, $0.30 offer -> refused (negative counts at 0.45)",
+      o.get("refused") and "runway" in o["reason"] and not made, o)
+made = acct([{"id": 1, "label": "mcp-master-a", "dph_total": 0.10}], credit=1.00, dph=0.30)
+o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+check("(R1) B: valid prices still pass", o.get("created") is True and made, o)
+# (R2) A1: non-dict entries count toward the ceiling
+made = acct([], credit=100, dph=0.2)
+_fj_acct = server._vastai_json
+server._vastai_json = lambda *a, timeout=20, **k: [None, "x", 7] if a[:2] in (("show", "instances-v1"), ("show", "instances")) else _fj_acct(*a, timeout=timeout, **k)
+o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+check("(R2) A: three non-dict entries fill the account ceiling", o.get("refused") and "account-wide ceiling" in o["reason"] and not made, o)
+# (R3) C1: status_msg masked for every instance
+for lbl in ("mcp-hearth-a", "mcp-master-a", "job"):
+    SECRET["status_msg"] = "pull https://h.example/x?token=abc&u=1 done; password=hunter2 api_key=zzz"
+    with_consumer("hearth"); show(lbl)
+    outs = {"creation": cst(5), "wait": wfr(5, 5)}
+    blob = json.dumps(outs)
+    check(f"(R3) C: label {lbl!r}: no query string / secret values in progress",
+          not any(x in blob for x in ("token=abc", "u=1", "hunter2", "zzz")), outs)
+    if lbl == "mcp-hearth-a":
+        check("(R3) C: own progress still shows the non-secret text", "pull https://h.example/x" in outs["creation"]["progress"], outs)
+SECRET["status_msg"] = "success, running http://1.2.3.4:8080/?token=abc"
+# (R4) D1: label suffix at most 48
+made = acct([])
+o = create(offer_id=7, disk_gb=10, label="a" * 500, max_lifetime_minutes=30)
+check("(R4) D: 500-character label refused with the reason", o.get("refused") and "48" in o["reason"] and not made, o)
+o = create(offer_id=7, disk_gb=10, label="a" * 49, max_lifetime_minutes=30)
+check("(R4) D: 49 characters refused", o.get("refused") and not made, o)
+o = create(offer_id=7, disk_gb=10, label="a" * 48, max_lifetime_minutes=30)
+check("(R4) D: 48 characters accepted", o.get("created") is True and made, o)
+with_consumer("master")
+
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

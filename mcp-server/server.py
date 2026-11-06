@@ -342,6 +342,29 @@ def _is_own(label):
     return why is None and _owner(label) == me
 
 
+_URL_QUERY_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#]*)\?\S*")
+_SECRET_KV_RE = re.compile(r"(?i)(\w*(?:token|key|password))\s*=\s*[^\s&]*")
+MAX_LABEL_SUFFIX = 48  # v1.11.2: the full label mcp-<consumer>-<suffix> stays short
+
+
+def _mask_msg(msg):
+    """v1.11.2: status_msg for any instance: URL query strings and token=/key=/password= values masked."""
+    if msg is None:
+        return None
+    t = msg if isinstance(msg, str) else str(msg)
+    t = _URL_QUERY_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
+    return _SECRET_KV_RE.sub(lambda m: m.group(1) + "=[MASKED]", t)
+
+
+def _burn_of(entry, cap):
+    """v1.11.2: $/h of one listed entry for the account-wide burn sum. Fail closed: anything that is not
+    a finite number >= 0 (missing, null, bool, string, NaN, inf, negative, non-dict entry) counts at cap."""
+    v = entry.get("dph_total") if isinstance(entry, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        return float(cap)
+    return float(v)
+
+
 def _redacted_note():
     return ("connection details removed: this instance is not this consumer's own "
             "(or VASTAI_MCP_CONSUMER is not set)")
@@ -712,7 +735,7 @@ def creation_status(instance_id: int) -> dict:
              else "scheduling" if actual in (None, "created")
              else str(actual))
     out = {"instance_id": instance_id, "actual_status": actual, "phase": phase,
-           "progress": d.get("status_msg"), "intended_status": d.get("intended_status"),
+           "progress": _mask_msg(d.get("status_msg")), "intended_status": d.get("intended_status"),
            "elapsed_seconds": elapsed, "ready": actual == "running"}
     if not _is_own(d.get("label")):  # status_msg can carry urls/ports
         out["progress"] = None
@@ -821,6 +844,9 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", label):
         # v1.11.1: the full label must match the strict owner pattern, or the slot would not count it
         return {"refused": True, "reason": f"label {label!r} must be 1+ characters of A-Z a-z 0-9 . _ - only"}
+    if len(label) > MAX_LABEL_SUFFIX:
+        return {"refused": True, "reason": f"label suffix is {len(label)} characters; at most {MAX_LABEL_SUFFIX} "
+                "are allowed so the full label mcp-<consumer>-<suffix> stays short"}
     lim = _limits()
     bad = _limit_problems(lim)
     if bad:
@@ -879,18 +905,14 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
             return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached for consumer "
                     f"'{me}' ({len(active)} '{own}' instances listed, any status). " + _limits_note()}
         # --- account-wide ceiling (v1.11.1): ANY label counts, whatever its status ---
-        everyone = [i for i in listed if isinstance(i, dict)]
+        everyone = list(listed)  # v1.11.2: every entry counts, parseable or not
         if len(everyone) >= ACCOUNT_MAX_INSTANCES:
             return {"refused": True, "reason": f"account-wide ceiling reached: {len(everyone)} instances on the "
                     f"account (any label, any status) >= {ACCOUNT_MAX_INSTANCES} (one per known consumer; "
                     "a constant in code). Unlabelled, website-rented and legacy mcp-<x> instances count too. "
                     + _limits_note()}
         # --- runway guard (v1.11.1): credit over the burn of EVERY active instance plus this one ---
-        try:
-            burn = dph + sum(float(i.get("dph_total") or 0) for i in everyone)
-        except (TypeError, ValueError):
-            return {"refused": True, "reason": "could not read the price of a listed instance",
-                    "hint": "the runway check cannot be skipped"}
+        burn = dph + sum(_burn_of(i, lim["max_dph"]) for i in everyone)  # bad/missing price counts at max_dph
         try:
             credit = float(_vastai_json("show", "user").get("credit") or 0)
         except Exception:
@@ -963,7 +985,7 @@ def wait_for_running(instance_id: int, timeout_seconds: int = 30) -> dict:
         if not isinstance(d, dict):
             d = {}
         last_status = d.get("actual_status")
-        last_msg = d.get("status_msg") if _is_own(d.get("label")) else None  # v1.11.1 redaction
+        last_msg = _mask_msg(d.get("status_msg")) if _is_own(d.get("label")) else None  # v1.11.1 redaction
         if last_status == "loading":
             saw_loading = True
         if last_status == "running":

@@ -4,6 +4,14 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.11.2 — 2026-11-06 — slot review round 2
+
+- 💸 B1/B2: in the account-wide burn sum an instance whose `dph_total` is missing, null, non-numeric, NaN, infinite or negative counts at `max_dph` (the per-GPU cap), not $0 or its raw value. A negative price can no longer cancel a real one.
+- 🔢 A1: every entry of the instance list counts toward the account-wide ceiling, dict or not.
+- 🙈 C1: `status_msg` (creation_status, wait_for_running) masks any URL query string and any `token=`, `key=`, `password=` value, for own instances too (other consumers' stays withheld).
+- 🏷️ D1: the label suffix given to `create_instance` is at most 48 characters, refused with the reason.
+- 🧪 `test_offline.py` +16 checks (R1–R4 of v1.11.2; 8 fail on v1.11.1).
+
 ## v1.11.1 — 2026-11-06 — slot review round 1
 
 - 🧱 Account-wide ceiling: `create_instance` refuses when the account already lists `ACCOUNT_MAX_INSTANCES` (= number of consumers, 3) instances of any label or status, so unlabelled, website-rented and legacy `mcp-<x>` instances can no longer bill beside three slots. Constant in code; `get_limits` reports `account_max_instances`. The per-consumer slot (`max_concurrent` 1, own prefix) stays.
