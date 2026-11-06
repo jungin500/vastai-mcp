@@ -37,7 +37,7 @@ def setup(insts, ledger=(), cfg=None, list_fail=False, destroy_result=None):
     def destroy(iid):
         calls.append(iid)
         return destroy_result or {"destroyed": True}
-    server._instances_list = lst; server.destroy_instance = destroy
+    server._instances_list = lst; server.watchdog_destroy = destroy
     return calls
 
 def go(*argv):
@@ -55,6 +55,14 @@ def cre(i, life, ts=None):
     e = {"event": "create", "instance_id": i, "max_lifetime_minutes": life}
     if ts is not None: e["ts"] = ts
     return e
+
+# v1.11: every consumer's mcp- instance is covered (mcp-hearth-, mcp-limenet-, legacy mcp-x)
+for lbl in ("mcp-hearth-job", "mcp-limenet-job", "mcp-master-job", "mcp-legacy"):
+    calls = setup([inst(31, lbl, 61)], [cre(31, 60)])
+    rc, _ = go()
+    check(f"V11 {lbl} past its lifetime is destroyed", rc == 0 and calls == [31], (rc, calls))
+calls = setup([inst(32, "mcp-hearth-job", 59)], [cre(32, 60)]); go()
+check("V11 mcp-hearth- under its lifetime is kept", calls == [], calls)
 
 # under / at / over the lifetime (ledger lifetime 60)
 for age, want in ((59, []), (60, []), (61, [1])):
@@ -109,7 +117,7 @@ check("destroy failure -> watchdog_failed ledger + log", rc == 0 and "watchdog_f
 
 # destroy raising never escapes
 def boom(iid): raise RuntimeError("x")
-setup([inst(14, "mcp-j", 999)], [cre(14, 60)]); server.destroy_instance = boom
+setup([inst(14, "mcp-j", 999)], [cre(14, 60)]); server.watchdog_destroy = boom
 rc, _ = go(); check("destroy raising: no exception, failure recorded", rc == 0 and "watchdog_failed" in ledger_events())
 
 # ---- v1.10.1 (review round 1) ----

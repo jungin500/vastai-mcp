@@ -4,6 +4,18 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.11 — 2026-11-06 — one slot per consumer
+
+JungIn D4 (Hearth session): "rental slot is not single. We use our own slot. with name it mustbe separated". AEMQ-00031 (Master session): "1 slot each, 0.45 $/h (Recommended)".
+
+- 🪪 `VASTAI_MCP_CONSUMER` = `master` | `limenet` | `hearth`, read on every call. Missing/unknown: `create_instance`, `run_remote`, `gpu_telemetry`, `get_logs`, `destroy_instance` refuse before any API call; `get_limits` reports `consumer_problem`.
+- 🏷️ Labels `mcp-<consumer>-<label>`; `max_concurrent` (still 1, config unchanged) counts only the consumer's own prefix. Create lock and no-retry + label lookup unchanged.
+- 🔒 Acting tools refuse another consumer's instance naming the owner (`owner` field); legacy `mcp-<x>` (no known consumer) counts toward no slot and is refused by every consumer.
+- 📋 `list_instances` rows carry `owner` (consumer or null).
+- 🛡️ Watchdog calls the new `server.watchdog_destroy` (any `mcp-` label, every consumer and legacy, no consumer env needed) instead of the consumer-gated tool.
+- 🧪 `test_offline.py` 226 checks (S1–S6), `test_watchdog.py` 53 (V11: mcp-hearth-/limenet-/master-/legacy past lifetime destroyed).
+- ⚠️ Each MCP registration must add `VASTAI_MCP_CONSUMER` before reconnecting, or it refuses every acting tool.
+
 ## v1.10.1 — 2026-11-06 — watchdog review round 1
 
 - 🛠️ launchd PATH: `scripts/install-watchdog.sh` resolves `command -v vastai`, refuses without it, and writes `EnvironmentVariables` PATH (that dir + `/usr/bin:/bin:/usr/sbin:/sbin`). The watchdog itself fails the run (exit 2, alert after 3) when `vastai` is not on PATH.

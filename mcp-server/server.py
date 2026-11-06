@@ -31,6 +31,10 @@ from fastmcp import FastMCP
 # Fixed in code, no env override (the docs say none exists). The label is the whole identity:
 # an instance named "mcp-..." by hand on the Vast.ai website also counts as tool-rented.
 LABEL_PREFIX = "mcp-"
+# v1.11 (JungIn D4 "We use our own slot. with name it mustbe separated"; AEMQ-00031 "1 slot each"):
+# every consumer has its own slot, prefix f"mcp-{consumer}-". Identity from VASTAI_MCP_CONSUMER,
+# read on every call; missing/unknown = fail closed for every tool that creates or acts on an instance.
+CONSUMERS = ("master", "limenet", "hearth")
 BUILTIN_MAX_LIFETIME_MIN = 180
 TIMER_NOTE = ("a timer is set, but a Docker test on 2026-11-05 showed it does not stop the "
               "container; destroy by hand")
@@ -300,6 +304,45 @@ def _is_managed(label):
     return bool(LABEL_PREFIX) and isinstance(label, str) and label.startswith(LABEL_PREFIX)
 
 
+def _consumer():
+    """(name, None) for a valid VASTAI_MCP_CONSUMER, else (None, reason). Never raises."""
+    raw = os.environ.get("VASTAI_MCP_CONSUMER")
+    if raw in CONSUMERS:
+        return raw, None
+    what = "not set" if raw is None else f"{raw!r} is not a known consumer"
+    return None, (f"VASTAI_MCP_CONSUMER is {what} (allowed: {', '.join(CONSUMERS)}); this server has no "
+                  "slot, so it refuses every tool that creates or acts on an instance. Ask the lead to fix the "
+                  "MCP registration (JungIn D4 / AEMQ-00031).")
+
+
+def _consumer_refusal(reason):
+    return {"refused": True, "error": "no consumer identity", "reason": reason}
+
+
+def _own_prefix(consumer):
+    return f"{LABEL_PREFIX}{consumer}-" if LABEL_PREFIX and consumer in CONSUMERS else None
+
+
+def _owner(label):
+    """The consumer whose prefix the label carries, or None (unprefixed, foreign or legacy mcp-<x>)."""
+    if not _is_managed(label):
+        return None
+    for c in CONSUMERS:
+        if label.startswith(_own_prefix(c)):
+            return c
+    return None
+
+
+def _not_own_refusal(instance_id, label, tool, me):
+    owner = _owner(label)
+    who = (f"belongs to consumer '{owner}'" if owner else
+           "is a legacy mcp- instance with no known consumer (it counts toward no slot; only the watchdog acts on it)")
+    return {"refused": True, "error": "instance belongs to another slot", "owner": owner,
+            "reason": f"{tool} acts only on this consumer's own instances (prefix '{_own_prefix(me)}'); "
+                      f"instance {instance_id} with label {label!r} {who}. Destroy it from its owner's session "
+                      "or on the Vast.ai website."}
+
+
 def _unmanaged_refusal(instance_id, label, tool):
     return {"refused": True, "error": "instance not rented by this tool",
             "reason": f"{tool} acts only on instances whose label starts with '{LABEL_PREFIX}' "
@@ -309,7 +352,11 @@ def _unmanaged_refusal(instance_id, label, tool):
 
 def _managed_instance(instance_id, tool, timeout=8):
     """ONE `show instance`, then the label gate. Returns (instance dict, None) or
-    (None, error/refusal dict). A lookup that fails or is not a dict refuses cleanly."""
+    (None, error/refusal dict). A lookup that fails or is not a dict refuses cleanly.
+    No consumer identity: refused before any API call."""
+    me, why = _consumer()
+    if why:
+        return None, _consumer_refusal(why)
     try:
         d = _vastai_json("show", "instance", str(instance_id), timeout=timeout)
     except Exception:
@@ -318,6 +365,8 @@ def _managed_instance(instance_id, tool, timeout=8):
         return None, {"error": "instance not found", "detail": "unexpected `show instance` result"}
     if not _is_managed(d.get("label")):
         return None, _unmanaged_refusal(instance_id, d.get("label"), tool)
+    if _owner(d.get("label")) != me:
+        return None, _not_own_refusal(instance_id, d.get("label"), tool, me)
     return d, None
 
 
@@ -562,7 +611,8 @@ def list_instances() -> list[dict]:
     """List your instances with live utilization (no SSH needed — read from the API).
 
     Per instance: instance_id, status, gpu, price_per_hour, gpu_util_pct,
-    cpu_util_pct, ram_used_pct, disk_used_pct, label, ssh (host:port).
+    cpu_util_pct, ram_used_pct, disk_used_pct, label, owner (the consumer whose slot it is,
+    or None for unprefixed, foreign or legacy mcp-<x> instances), ssh (host:port).
     """
     out = []
     for i in _instances_list():
@@ -572,7 +622,8 @@ def list_instances() -> list[dict]:
             "price_per_hour": round(float(i.get("dph_total") or 0), 4),
             "gpu_util_pct": _pct(i.get("gpu_util")), "cpu_util_pct": _pct(i.get("cpu_util")),
             "ram_used_pct": _pct(i.get("mem_usage")), "disk_used_pct": _pct(i.get("disk_usage")),
-            "label": i.get("label"), "ssh": (f"{host}:{port}" if host else None),
+            "label": i.get("label"), "owner": _owner(i.get("label")),
+            "ssh": (f"{host}:{port}" if host else None),
         })
     return out
 
@@ -734,10 +785,14 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     The price must come from the API (search cache or id lookup); the caller cannot state it.
     image: None = the default image; otherwise it must be one of the allowed images
     (ALLOWED_IMAGES in server.py, edited by JungIn only); any other image is refused.
-    Every instance the API lists counts toward max_concurrent. A create lock serialises
+    Only instances labelled with THIS consumer's prefix (mcp-<consumer>-) count toward
+    max_concurrent (one slot per consumer, JungIn D4 / AEMQ-00031); no VASTAI_MCP_CONSUMER = refused. A create lock serialises
     the check-and-create so parallel calls cannot overshoot the cap. Invalid limits refuse.
     After this, poll with wait_for_running().
     """
+    me, why = _consumer()
+    if why:
+        return _consumer_refusal(why)
     lim = _limits()
     bad = _limit_problems(lim)
     if bad:
@@ -779,20 +834,22 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     if dph > lim["max_dph"]:
         return {"refused": True, "reason": f"price ${dph}/hr (incl. {disk_gb}GB storage) exceeds the "
                 f"${lim['max_dph']}/hr cap. " + _limits_note()}
-    full_label = f"{LABEL_PREFIX}{label}"
+    own = _own_prefix(me)
+    full_label = f"{own}{label}"
     with _create_lock() as got:
         if not got:
             return {"refused": True, "reason": f"another create is in progress (create lock not taken "
                     f"within {LOCK_TIMEOUT_S:g}s); nothing was created", "hint": "retry later"}
-        # --- concurrency guard: EVERY listed instance counts, whatever its status ---
+        # --- concurrency guard: this consumer's own instances count, whatever their status ---
         try:
-            active = _instances_list()
+            listed = _instances_list()
+            active = [i for i in listed if isinstance(i, dict) and _owner(i.get("label")) == me]
         except Exception:
             return {"refused": True, "reason": "could not verify running instances (API error)",
                     "hint": "retry later; the check cannot be skipped"}
         if len(active) >= lim["max_concurrent"]:
-            return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached "
-                    f"({len(active)} instances listed, any status). " + _limits_note()}
+            return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached for consumer "
+                    f"'{me}' ({len(active)} '{own}' instances listed, any status). " + _limits_note()}
         # --- runway guard ---
         try:
             credit = float(_vastai_json("show", "user").get("credit") or 0)
@@ -807,7 +864,7 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         onstart = _build_onstart(max_lifetime_minutes)
         if onstart:
             create_args += ["--onstart-cmd", onstart]
-        before_ids = {str(i.get("id")) for i in active}
+        before_ids = {str(i.get("id")) for i in listed if isinstance(i, dict)}
         try:
             resp = _vastai_json(*create_args, retries=1)  # never retry a create (double-rent risk)
         except Exception as e:
@@ -889,7 +946,23 @@ def destroy_instance(instance_id: int) -> dict:
     the Vast.ai website. The check is label-prefix only (not a ledger lookup): an instance
     named "mcp-..." by hand on the website also counts as tool-rented.
     destroyed=True only after a re-list shows the instance gone; a CLI exit 0 is not enough.
+    v1.11: only this consumer's own instances (mcp-<consumer>-); another consumer's or a legacy
+    mcp-<x> instance is refused naming the owner; no VASTAI_MCP_CONSUMER = refused.
     """
+    me, why = _consumer()
+    if why:
+        r = _consumer_refusal(why); r["destroyed"] = False
+        return r
+    return _destroy(instance_id, me)
+
+
+def watchdog_destroy(instance_id):
+    """The watchdog's destroy: every mcp- instance of every consumer, legacy ones included."""
+    return _destroy(instance_id, None)
+
+
+def _destroy(instance_id, me):
+    """me = a consumer (own slot only) or None (watchdog: any mcp- label)."""
     deadline = _now() + DESTROY_DEADLINE_S
     try:
         insts = _instances_list(deadline)
@@ -903,6 +976,9 @@ def destroy_instance(instance_id: int) -> dict:
         return {"destroyed": False, "refused": True,
                 "reason": f"refused: label {lbl!r} was not created by this tool (prefix '{LABEL_PREFIX}'); "
                           "destroy it on the Vast.ai website"}
+    if me is not None and _owner(lbl) != me:
+        r = _not_own_refusal(instance_id, lbl, "destroy_instance", me); r["destroyed"] = False
+        return r
     remaining = deadline - _now()
     if remaining <= 0:
         return _destroy_failed(instance_id, lbl, f"could not confirm within {DESTROY_DEADLINE_S:g} s", "")
@@ -951,7 +1027,12 @@ def get_limits() -> dict:
     and where they're stored. Read-only: the limits file is edited by JungIn by hand
     (ask the lead); no tool changes it."""
     lim = _limits()
-    lim["label_prefix"] = LABEL_PREFIX
+    me, why = _consumer()
+    lim["consumer"] = me
+    lim["label_prefix"] = _own_prefix(me)
+    if why:
+        lim["consumer_problem"] = why
+    lim["max_concurrent_scope"] = "per consumer (own mcp-<consumer>- instances only)"
     lim["config_file"] = str(CONFIG_PATH)
     return lim
 

@@ -16,6 +16,7 @@ sleep 60
 """)
 os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
 os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
+os.environ["VASTAI_MCP_CONSUMER"] = "master"  # v1.11: tests run as the master slot unless a check changes it
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
 _REAL_VASTAI_JSON = server._vastai_json
@@ -110,7 +111,7 @@ def world(instances=(), credit=100, offer_dph=0.20, fail=()):
     server._OFFER_CACHE.clear()
 NOTE = "limits are set by JungIn in"
 r = (lambda **k: create(offer_id=7, disk_gb=10, **k))
-world(instances=[{"actual_status": "running"}])
+world(instances=[{"actual_status": "running", "label": "mcp-master-a"}])
 o = r(); check("(b) concurrency guard refuses", o.get("refused") and "max_concurrent" in o["reason"] and NOTE in o["reason"], o)
 world(offer_dph=0.99)
 o = r(); check("(b) max_dph guard refuses", o.get("refused") and "cap" in o["reason"] and NOTE in o["reason"], o)
@@ -191,13 +192,13 @@ check("(f) no 'set_limits' anywhere in server.py", "set_limits" not in src)
 import threading
 server._limits = lambda: dict(LIM)
 for st in (None, "scheduling", "exited", "stopped", "offline", "loading", "created", "running"):
-    world(instances=[{"id": 1, "actual_status": st}])
+    world(instances=[{"id": 1, "actual_status": st, "label": "mcp-master-a"}])
     o = r(); check(f"(1) listed instance with status {st!r} counts", o.get("refused") and "max_concurrent" in o["reason"], o)
 # (2) race: 4 threads, max_concurrent=1, list reflects created instances
 def race(use_lock):
     created = []
     def fj(*args, timeout=20, **_kw):
-        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [{"id": c, "actual_status": None} for c in list(created)]
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [{"id": c, "actual_status": None, "label": "mcp-master-job"} for c in list(created)]
         if args[:2] == ("show", "user"): return {"credit": 100}
         if args[0] == "create":
             time.sleep(0.3); created.append(len(created) + 1000); return {"success": True, "new_contract": created[-1]}
@@ -256,7 +257,7 @@ server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_n
 open(server.LEDGER, "w").close()
 o = create(offer_id=7, disk_gb=10, label="t1", max_lifetime_minutes=30)
 a = list(cargs[0]) if cargs else []
-check("(7) allowed create succeeds with result fields", o.get("created") is True and o["instance_id"] == 4242 and o["price_per_hour"] == 0.3 and o["label"] == "mcp-t1"
+check("(7) allowed create succeeds with result fields", o.get("created") is True and o["instance_id"] == 4242 and o["price_per_hour"] == 0.3 and o["label"] == "mcp-master-t1"
       and o["max_lifetime_minutes"] == 30 and o["gpu"] == "RTX 3090" and "instance_api_key" not in o, o)
 oc = a[a.index("--onstart-cmd") + 1] if "--onstart-cmd" in a else ""
 check("(7) create args: --cancel-unavail --ssh --direct, timer in onstart", all(x in a for x in ("--cancel-unavail", "--ssh", "--direct")) and "sleep 1800" in oc and "kill -9 1" in oc, a)
@@ -277,7 +278,7 @@ def run_factory(listed):
         raise AssertionError(args)
     return fr, calls
 server._vastai_json = _orig_vastai_json
-for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-t8"}], "recover")):
+for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-master-t8"}], "recover")):
     fr, calls = run_factory(listed); server._run = fr
     server._OFFER_CACHE.clear(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
     open(server.LEDGER, "w").close()
@@ -319,10 +320,10 @@ for lbl in (None, "", "job", "my-mcp-x", "MCP-x", 42):
         o = fn(5, "echo hi") if nm == "run_remote" else fn(5)
         check(f"(19) {nm} refuses label {lbl!r}, no ssh", o.get("refused") is True and nm in o["reason"] and not ssh_calls, o)
 for fn, nm in ((rr, "run_remote"), (gt, "gpu_telemetry")):
-    inst_world("mcp-job"); ssh_calls.clear()
+    inst_world("mcp-master-job"); ssh_calls.clear()
     o = fn(5, "echo hi") if nm == "run_remote" else fn(5)
     check(f"(19) {nm} runs on an mcp- instance", not o.get("refused") and len(ssh_calls) == 1, o)
-inst_world("mcp-job", status="stopped"); ssh_calls.clear()
+inst_world("mcp-master-job", status="stopped"); ssh_calls.clear()
 o = rr(5, "echo hi"); check("(19) run_remote on a stopped mcp- instance still says not running", o.get("error") == "instance not running" and not ssh_calls, o)
 saved_prefix = server.LABEL_PREFIX; server.LABEL_PREFIX = ""
 inst_world("anything"); ssh_calls.clear()
@@ -352,7 +353,7 @@ except TypeError:
 _gone = {"v": False}
 def _fj_gone(*args, timeout=20, **_kw):
     if args[:2] in (("show", "instances-v1"), ("show", "instances")):
-        return [] if _gone["v"] else [{"id": 9, "label": "mcp-job"}]
+        return [] if _gone["v"] else [{"id": 9, "label": "mcp-master-job"}]
     raise AssertionError(args)
 server._vastai_json = _fj_gone
 server._run = lambda args, timeout=20: run_calls.append(list(args)) or _gone.update(v=True) or _sp.CompletedProcess(args, 0, "destroying", "")
@@ -384,7 +385,7 @@ for img, want in ((None, server.BUILTIN_DEFAULT_IMAGE), ("", server.BUILTIN_DEFA
 
 # ---- v1.9.1 (review round 1) ----
 gl_ = tool("get_logs")
-SHOW = {"id": 5, "label": "mcp-job", "actual_status": "running", "public_ipaddr": "127.0.0.1", "direct_port_start": 2222}
+SHOW = {"id": 5, "label": "mcp-master-job", "actual_status": "running", "public_ipaddr": "127.0.0.1", "direct_port_start": 2222}
 def show_world(result):
     def fj(*args, timeout=20, **_kw):
         if args[:2] == ("show", "instance"): return result
@@ -435,7 +436,7 @@ check("(R7) gpu_telemetry ssh args pinned", len(ssh_calls) == 1 and ssh_calls[0]
 server._ssh = real_ssh
 # (R2) destroy: destroyed=True only after a re-list shows it gone; ledger destroy vs destroy_failed
 server.DESTROY_CONFIRM_SLEEP_S = 0
-def destroy_world(rc, out, gone_after, base=({"id": 9, "label": "mcp-job"},), relist_fails=False):
+def destroy_world(rc, out, gone_after, base=({"id": 9, "label": "mcp-master-job"},), relist_fails=False):
     st = {"destroyed": False, "lists": 0}
     def fj(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")):
@@ -476,7 +477,7 @@ def fj_flaky(*args, timeout=20, **_kw):
         if st["destroyed"]:
             st["n"] += 1
             if st["n"] <= 2: raise RuntimeError("api down")  # both CLI forms of the first re-list
-        return [{"id": 9, "label": "mcp-job"}]
+        return [{"id": 9, "label": "mcp-master-job"}]
     raise AssertionError(args)
 server._vastai_json = fj_flaky
 server._run = lambda args, timeout=20: st.update(destroyed=True) or _sp.CompletedProcess(args, 0, "ok", "")
@@ -500,7 +501,7 @@ def slow_cli(call_s, destroyed_visible=False):
         if args[0] == "destroy":
             st["destroyed"] = True
             return _sp.CompletedProcess(args, 0, "ok", "")
-        body = "[]" if (st["destroyed"] and destroyed_visible) else '[{"id": 9, "label": "mcp-job"}]'
+        body = "[]" if (st["destroyed"] and destroyed_visible) else '[{"id": 9, "label": "mcp-master-job"}]'
         return _sp.CompletedProcess(args, 0, body, "")
     return st, fr
 # restore the real _vastai_json (earlier tests replaced it with fakes)
@@ -518,10 +519,10 @@ def fr_slow_relist(args, timeout=20):
         st["destroyed"] = True; clk["t"] += 1
         return _sp.CompletedProcess(args, 0, "ok", "")
     if not st["destroyed"]:
-        clk["t"] += 1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-job"}]', "")
+        clk["t"] += 1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-master-job"}]', "")
     clk["t"] += min(15, timeout)
     return _sp.CompletedProcess(args, 124 if timeout < 15 else 0, "", "timed out") if timeout < 15 else \
-        _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-job"}]', "")
+        _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-master-job"}]', "")
 server._run = fr_slow_relist; open(server.LEDGER, "w").close()
 o = dst(9); L = ledger()
 check("(R5) slow re-lists: total <= 50 s", clk["t"] <= 50.0 + 1e-9, clk["t"])
@@ -533,7 +534,7 @@ def fr_burn(args, timeout=20):
     if args[0] == "destroy":
         st["destroyed"] = True; clk["t"] = 49.5
         return _sp.CompletedProcess(args, 0, "ok", "")
-    clk["t"] += 0.1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-job"}]', "")
+    clk["t"] += 0.1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-master-job"}]', "")
 server._run = fr_burn; open(server.LEDGER, "w").close()
 o = dst(9)
 check("(R5) deadline passes -> 'could not confirm within 50 s', total <= 50 s",
@@ -545,7 +546,7 @@ check("(R5) healthy destroy is confirmed (destroyed True, ledger destroy, < 50 s
       o.get("destroyed") is True and [x["event"] for x in L] == ["destroy"] and clk["t"] < 50.0, (o, L, clk["t"]))
 server._now, server._sleep = real_now, real_sleep2
 # (R4) malformed list entries are skipped, not fatal
-bad_entries = ({"id": None}, {"id": "abc"}, {}, {"id": [1]}, "junk", None, {"id": 9, "label": "mcp-job"})
+bad_entries = ({"id": None}, {"id": "abc"}, {}, {"id": [1]}, "junk", None, {"id": 9, "label": "mcp-master-job"})
 destroy_world(0, "ok", gone_after=True, base=bad_entries)
 try:
     o = dst(9); ok = o.get("destroyed") is True and run_calls == [["destroy", "instance", "9", "-y"]]
@@ -569,6 +570,85 @@ check("(R6) no env read for the prefix in server.py", "VASTAI_MCP_LABEL_PREFIX" 
 # (9) the timer is not called a money safety in the create result
 check("(9) create result auto_destruct says the timer does not stop the container",
       "does not stop the container" in getattr(server, "TIMER_NOTE", "") and "money safety" not in inspect.getsource(create).split('"""')[-1])
+
+# ---- v1.11: one slot per consumer (JungIn D4 "We use our own slot. with name it mustbe separated"; AEMQ-00031) ----
+gl_fn, li_fn, logs_fn = tool("get_limits"), tool("list_instances"), tool("get_logs")
+server._limits = lambda: dict(LIM)
+def with_consumer(v):
+    if v is None: os.environ.pop("VASTAI_MCP_CONSUMER", None)
+    else: os.environ["VASTAI_MCP_CONSUMER"] = v
+for bad in (None, "", "Master", "other", "mcp-"):
+    with_consumer(bad); server._vastai_json = boom; server._run = boom
+    tag = f"consumer={bad!r}"
+    try:
+        outs = {"create": create(offer_id=7, disk_gb=10), "run_remote": rr(5, "x"), "gpu_telemetry": gt(5),
+                "get_logs": logs_fn(5), "destroy": dst(9)}
+        ok = all(o.get("refused") is True and "VASTAI_MCP_CONSUMER" in o["reason"] for o in outs.values())
+        ok = ok and outs["destroy"].get("destroyed") is False
+    except AssertionError as e:
+        outs, ok = repr(e), False
+    check(f"(S1) {tag}: every acting tool refuses before any API call", ok, outs)
+    g = gl_fn()
+    check(f"(S1) {tag}: get_limits runs and reports the problem", g.get("consumer") is None and g.get("label_prefix") is None
+          and "VASTAI_MCP_CONSUMER" in g.get("consumer_problem", ""), g)
+server._run = real_run
+for c in ("master", "limenet", "hearth"):
+    with_consumer(c); g = gl_fn()
+    check(f"(S2) {c}: get_limits prefix mcp-{c}-, no problem", g["consumer"] == c and g["label_prefix"] == f"mcp-{c}-" and "consumer_problem" not in g, g)
+    world(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}
+    seen_args = []
+    def fjc(*args, timeout=20, **_kw):
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")):
+            return [{"id": 1, "label": f"mcp-{o}-x"} for o in ("master", "limenet", "hearth") if o != c] + [{"id": 2, "label": "mcp-legacy"}, {"id": 3, "label": "job"}]
+        if args[:2] == ("show", "user"): return {"credit": 100}
+        if args[0] == "create": seen_args.append(args); return {"success": True, "new_contract": 77}
+        raise AssertionError(args)
+    server._vastai_json = fjc; open(server.LEDGER, "w").close()
+    o = create(offer_id=7, disk_gb=10, label="j", max_lifetime_minutes=30)
+    check(f"(S3) {c}: other consumers', legacy and foreign instances do not fill its slot; label mcp-{c}-j",
+          o.get("created") is True and o["label"] == f"mcp-{c}-j" and seen_args and seen_args[0][seen_args[0].index("--label") + 1] == f"mcp-{c}-j", o)
+    def fjfull(*args, timeout=20, **_kw):
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [{"id": 4, "label": f"mcp-{c}-old", "actual_status": "exited"}]
+        if args[0] == "create": raise AssertionError("create must not be reached")
+        return {"credit": 100}
+    server._vastai_json = fjfull
+    o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+    check(f"(S3) {c}: its own instance fills its slot (max_concurrent=1)", o.get("refused") and "max_concurrent" in o["reason"] and c in o["reason"], o)
+# (S4) acting tools: own allowed, other consumer refused naming owner, legacy refused
+with_consumer("hearth")
+server._ssh = lambda inst, cmd, **k: ssh_calls.append(cmd) or {"mode": "direct", "exit_code": 0, "stdout": "G,1,2,3,4,5", "stderr": ""}
+for lbl, owner in (("mcp-master-job", "master"), ("mcp-limenet-job", "limenet"), ("mcp-job", None), ("mcp-hearthx-job", None)):
+    for fn, nm in ((rr, "run_remote"), (gt, "gpu_telemetry")):
+        inst_world(lbl); ssh_calls.clear()
+        o = fn(5, "echo hi") if nm == "run_remote" else fn(5)
+        named = (f"consumer '{owner}'" in o.get("reason", "")) if owner else ("legacy" in o.get("reason", ""))
+        check(f"(S4) hearth {nm} refuses {lbl!r} (owner {owner}), no ssh", o.get("refused") is True and o.get("owner") == owner and named and not ssh_calls, o)
+    destroy_world(0, "ok", gone_after=True, base=({"id": 9, "label": lbl},))
+    o = dst(9)
+    check(f"(S4) hearth destroy refuses {lbl!r} (owner {owner}), no CLI, no ledger", o.get("refused") is True and o.get("destroyed") is False
+          and o.get("owner") == owner and not run_calls and ledger() == [], o)
+inst_world("mcp-hearth-job"); ssh_calls.clear()
+o = rr(5, "echo hi"); check("(S4) hearth run_remote runs on its own mcp-hearth- instance", not o.get("refused") and len(ssh_calls) == 1, o)
+destroy_world(0, "ok", gone_after=True, base=({"id": 9, "label": "mcp-hearth-job"},))
+o = dst(9); check("(S4) hearth destroys its own instance", o.get("destroyed") is True and [x["event"] for x in ledger()] == ["destroy"], o)
+# (S5) watchdog path: any mcp- label (other consumer, legacy) is destroyed; unprefixed still refused
+for lbl in ("mcp-master-job", "mcp-job"):
+    destroy_world(0, "ok", gone_after=True, base=({"id": 9, "label": lbl},))
+    o = server.watchdog_destroy(9)
+    check(f"(S5) watchdog_destroy acts on {lbl!r} whatever the consumer", o.get("destroyed") is True and run_calls == [["destroy", "instance", "9", "-y"]], o)
+destroy_world(0, "ok", gone_after=True, base=({"id": 9, "label": "job"},))
+o = server.watchdog_destroy(9); check("(S5) watchdog_destroy still refuses an unprefixed label", o.get("refused") is True and not run_calls, o)
+with_consumer(None)
+destroy_world(0, "ok", gone_after=True, base=({"id": 9, "label": "mcp-hearth-job"},))
+o = server.watchdog_destroy(9); check("(S5) watchdog_destroy needs no VASTAI_MCP_CONSUMER (launchd)", o.get("destroyed") is True, o)
+server._run = real_run; server._ssh = real_ssh
+# (S6) list_instances marks the owner of each row
+server._vastai_json = lambda *a, timeout=20, **_kw: [{"id": 1, "label": "mcp-master-a"}, {"id": 2, "label": "mcp-hearth-b"}, {"id": 3, "label": "mcp-x"}, {"id": 4, "label": "job"}, {"id": 5}]
+for c in (None, "limenet"):
+    with_consumer(c)
+    rows = li_fn()
+    check(f"(S6) list_instances (consumer {c}) lists all, owner per row", [x["owner"] for x in rows] == ["master", "hearth", None, None, None], rows)
+with_consumer("master")
 
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

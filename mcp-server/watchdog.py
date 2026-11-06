@@ -3,7 +3,7 @@
 
 Destroy-only. Run by launchd every 10 minutes. It lists instances through the server's own
 code path and, for every instance whose label starts with "mcp-" and whose age exceeds its
-lifetime, calls server.destroy_instance (which re-checks the prefix and confirms by a re-list).
+lifetime, calls server.watchdog_destroy (the shared destroy path: re-checks the "mcp-" prefix, any consumer or legacy, and confirms by a re-list).
 It never creates anything and never touches a non-"mcp-" instance.
 
   lifetime = the ledger create line's max_lifetime_minutes for that id, else config max_lifetime_min
@@ -287,7 +287,7 @@ def run(argv=None):
         ok = failed = 0
         for iid, lbl, age, life, src in due:
             try:
-                r = server.destroy_instance(iid)
+                r = server.watchdog_destroy(iid)
             except Exception as e:
                 r = {"destroyed": False, "reason": f"raised {type(e).__name__}: {e}"}
             if r.get("destroyed"):
