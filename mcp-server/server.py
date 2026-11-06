@@ -187,8 +187,9 @@ def _vastai_json(*args, timeout=20, retries=2, deadline=None):
 
 
 def _instances_list(deadline=None):
+    """v1.11.3: a list, or an exception. A successful call whose body is not a list (nor the documented
+    wrapper dict holding one under instances/results/data) is an error, never an empty account."""
     last_exc = None
-    succeeded = False
     for cmd in (("show", "instances-v1"), ("show", "instances")):
         try:
             if deadline is None:
@@ -198,19 +199,14 @@ def _instances_list(deadline=None):
         except Exception as e:
             last_exc = e
             continue
-        succeeded = True
         if isinstance(raw, list):
             return raw
         if isinstance(raw, dict):
             for k in ("instances", "results", "data"):
                 if isinstance(raw.get(k), list):
                     return raw[k]
-            return []
-    if not succeeded and last_exc is not None:
-        # Both CLI calls failed: distinguish API failure from a genuinely-empty
-        # account by re-raising rather than masquerading as "no instances".
-        raise last_exc
-    return []
+        last_exc = RuntimeError(f"instance list body is not a list ({type(raw).__name__}: {str(raw)[:80]})")
+    raise last_exc if last_exc is not None else RuntimeError("instance list unavailable")
 
 
 def _ledger(event, **kw):
@@ -342,18 +338,39 @@ def _is_own(label):
     return why is None and _owner(label) == me
 
 
-_URL_QUERY_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#]*)\?\S*")
-_SECRET_KV_RE = re.compile(r"(?i)(\w*(?:token|key|password))\s*=\s*[^\s&]*")
 MAX_LABEL_SUFFIX = 48  # v1.11.2: the full label mcp-<consumer>-<suffix> stays short
+MAX_STATUS_MSG = 512  # v1.11.3: status_msg is cut BEFORE any regex runs
+# v1.11.3: every pattern starts at a literal or a fixed-length alternative and has no nested or
+# overlapping quantifiers, so each runs in linear time on the (already bounded) text.
+_URL_USERINFO_RE = re.compile(r"://[^\s/@?#]{1,512}@")
+_URL_QUERY_RE = re.compile(r"(://[^\s?#]{0,512})\?[^\s#]{0,512}")
+_SECRET_KV_RE = re.compile(r"(?i)(token|api[-_]?key|key|secret|passw(?:or)?d|authorization|bearer)"
+                           r"([\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)(?:bearer[ \t]{1,8})?[^\s\"'&,;}]{0,512}")
+_BEARER_RE = re.compile(r"(?i)(bearer[ \t]{1,8})[^\s\"'&,;}]{1,512}")
 
 
 def _mask_msg(msg):
-    """v1.11.2: status_msg for any instance: URL query strings and token=/key=/password= values masked."""
+    """v1.11.3: status_msg for any instance, cut to MAX_STATUS_MSG first; URL userinfo and query strings
+    and the value after token/api-key/key/secret/password/authorization/bearer (= or :) masked."""
     if msg is None:
         return None
     t = msg if isinstance(msg, str) else str(msg)
+    cut = len(t) > MAX_STATUS_MSG
+    t = t[:MAX_STATUS_MSG]
+    t = _URL_USERINFO_RE.sub("://[MASKED]@", t)
     t = _URL_QUERY_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
-    return _SECRET_KV_RE.sub(lambda m: m.group(1) + "=[MASKED]", t)
+    t = _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
+    t = _BEARER_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    return t + (" [truncated]" if cut else "")
+
+
+def _price(v):
+    """v1.11.3: a listed price for display: None -> 0 (unchanged), a finite number -> rounded, else None."""
+    if v is None:
+        return 0.0
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return None
+    return round(float(v), 4)
 
 
 def _burn_of(entry, cap):
@@ -651,17 +668,33 @@ def list_instances() -> list[dict]:
     cpu_util_pct, ram_used_pct, disk_used_pct, label, owner (the consumer whose slot it is,
     or None for unprefixed, foreign or legacy mcp-<x> instances), ssh (host:port).
     """
+    try:
+        listed = _instances_list()
+    except Exception as e:  # v1.11.3: an error is reported, never an empty account
+        return [{"error": "could not list instances", "detail": str(e)[:200], "hint": "retry"}]
     out = []
-    for i in _instances_list():
-        host, port, _ = _ssh_endpoint(i)
-        out.append({
+    for i in listed:
+        if not isinstance(i, dict):  # v1.11.3: keep the row, marked unparsed
+            out.append({"instance_id": None, "status": None, "gpu": None, "price_per_hour": None,
+                        "gpu_util_pct": None, "cpu_util_pct": None, "ram_used_pct": None, "disk_used_pct": None,
+                        "label": None, "owner": None, "ssh": None, "unparsed": True})
+            continue
+        try:
+            host, port, _ = _ssh_endpoint(i)
+        except Exception:
+            host = port = None
+        price = _price(i.get("dph_total"))
+        row = {
             "instance_id": i.get("id"), "status": i.get("actual_status"), "gpu": i.get("gpu_name"),
-            "price_per_hour": round(float(i.get("dph_total") or 0), 4),
+            "price_per_hour": price,
             "gpu_util_pct": _pct(i.get("gpu_util")), "cpu_util_pct": _pct(i.get("cpu_util")),
             "ram_used_pct": _pct(i.get("mem_usage")), "disk_used_pct": _pct(i.get("disk_usage")),
             "label": i.get("label"), "owner": _owner(i.get("label")),
             "ssh": (f"{host}:{port}" if host and _is_own(i.get("label")) else None),
-        })
+        }
+        if price is None:
+            row["unparsed"] = True
+        out.append(row)
     return out
 
 
@@ -678,7 +711,7 @@ def instance_details(instance_id: int) -> dict:
     own = _is_own(d.get("label"))
     out = {
         "instance_id": d.get("id"), "found": True, "status": d.get("actual_status"), "gpu": d.get("gpu_name"),
-        "num_gpus": d.get("num_gpus"), "price_per_hour": round(float(d.get("dph_total") or 0), 4),
+        "num_gpus": d.get("num_gpus"), "price_per_hour": _price(d.get("dph_total")),
         "gpu_util_pct": _pct(d.get("gpu_util")), "cpu_cores_effective": d.get("cpu_cores_effective"),
         "gpu_frac": d.get("gpu_frac"), "host_ram_mb": d.get("cpu_ram"), "disk_gb": d.get("disk_space"),
         "ssh_direct": (f"{d.get('public_ipaddr')}:{d.get('direct_port_start')}"
@@ -686,6 +719,8 @@ def instance_details(instance_id: int) -> dict:
         "ssh_proxy": (f"{d.get('ssh_host')}:{d.get('ssh_port')}" if d.get("ssh_host") else None),
         "label": d.get("label"), "owner": _owner(d.get("label")), "image": d.get("image_uuid"),
     }
+    if out["price_per_hour"] is None:
+        out["unparsed"] = True  # v1.11.3
     if not own:  # v1.11.1: status stays visible; endpoints are this consumer's only
         out["ssh_direct"] = out["ssh_proxy"] = None
         out["redacted"] = _redacted_note()

@@ -752,5 +752,56 @@ o = create(offer_id=7, disk_gb=10, label="a" * 48, max_lifetime_minutes=30)
 check("(R4) D: 48 characters accepted", o.get("created") is True and made, o)
 with_consumer("master")
 
+# ---- v1.11.3 (review round 3) ----
+import time as _t
+with_consumer("hearth")
+# (T1) NEW-1: a successful list call with a non-list body is an error, never an empty account
+for nm, body in (("error dict", {"error": "boom"}), ("None", None), ("string", "oops"), ("empty dict", {})):
+    made = acct([], credit=100, dph=0.2)
+    _fj_t1 = server._vastai_json
+    server._vastai_json = (lambda b, f: (lambda *a, timeout=20, **k: b if a[:2] in (("show", "instances-v1"), ("show", "instances"))
+                                          else f(*a, timeout=timeout, **k)))(body, _fj_t1)
+    o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+    check(f"(T1) NEW-1: list body {nm} -> create refused with the reason", o.get("refused") is True and "could not verify" in o.get("reason", "") and not made, o)
+    rows = li_fn()
+    check(f"(T1) NEW-1: list body {nm} -> list_instances reports the error", len(rows) == 1 and "error" in rows[0], rows)
+    b = tool("budget_status")()
+    check(f"(T1) NEW-1: list body {nm} -> budget_status reports the error", "error" in b, b)
+made = acct([{"id": 1, "label": "job"}], credit=100, dph=0.2)
+server._vastai_json = (lambda f: lambda *a, timeout=20, **k: {"instances": [{"id": 1, "label": "job"}]} if a[:2] in (("show", "instances-v1"), ("show", "instances")) else f(*a, timeout=timeout, **k))(server._vastai_json)
+o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
+check("(T1) NEW-1: the documented wrapper {instances: [...]} still works", o.get("created") is True and made, o)
+# (T2) NEW-2: bounded, linear masking
+t0 = _t.monotonic(); m = server._mask_msg("a" * 65536 + " token=SEKRIT"); dt = _t.monotonic() - t0
+check(f"(T2) NEW-2: 64k letters + token masked in {dt:.4f}s < 0.2s", dt < 0.2, dt)
+check("(T2) NEW-2: cut to 512 with a [truncated] marker", m.endswith("[truncated]") and len(m) <= 512 + len(" [truncated]"), len(m))
+t0 = _t.monotonic(); server._mask_msg(("tokenkey" * 9000) + ("://" * 9000)); dt = _t.monotonic() - t0
+check(f"(T2) NEW-2: keyword/scheme runs masked in {dt:.4f}s < 0.2s", dt < 0.2, dt)
+check("(T2) NEW-2: a short message is not marked truncated", server._mask_msg("ok") == "ok")
+# (T3) NEW-3: forms that must be masked
+for raw, sec in (("Token: tk111", "tk111"), ("API-KEY: ak222", "ak222"), ("Authorization: Bearer br333", "br333"),
+                 ("password: pw444", "pw444"), ("passwd=pw555", "pw555"), ("secret=sc666", "sc666"),
+                 ('{"token":"tj777"}', "tj777"), ("ssh://user:pw888@host/x", "pw888"), ("ssh://user:pw888@host/x", "user"),
+                 ("https://h/x?q=qs999", "qs999"), ("Bearer bb000", "bb000"), ("access_token=at111", "at111"),
+                 ("PASSWORD = pp222", "pp222"), ("api_key: 'aq333'", "aq333")):
+    m = server._mask_msg(raw)
+    check(f"(T3) NEW-3: {raw!r} -> {sec!r} masked", sec not in m and "[MASKED]" in m, m)
+# (T4) NEW-4: a string dph_total or a non-dict entry does not crash the read tools
+server._vastai_json = lambda *a, timeout=20, **_kw: [{"id": 1, "label": "job", "dph_total": "0.3"}, "junk", None, {"id": 2, "dph_total": 0.25}]
+try:
+    rows = li_fn(); ok = (len(rows) == 4 and rows[0]["price_per_hour"] is None and rows[0].get("unparsed")
+                          and rows[1].get("unparsed") and rows[2].get("unparsed") and rows[3]["price_per_hour"] == 0.25
+                          and not rows[3].get("unparsed"))
+except Exception as e:
+    rows, ok = repr(e), False
+check("(T4) NEW-4: list_instances keeps every row, unknown fields null, marked unparsed", ok, rows)
+server._vastai_json = lambda *a, timeout=20, **_kw: {"id": 3, "label": "job", "dph_total": "abc", "actual_status": "running"}
+try:
+    d = det(3); ok = d.get("found") and d["price_per_hour"] is None and d.get("unparsed") and d["status"] == "running"
+except Exception as e:
+    d, ok = repr(e), False
+check("(T4) NEW-4: instance_details with a string dph_total -> no crash, null, unparsed", ok, d)
+with_consumer("master")
+
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

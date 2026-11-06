@@ -4,6 +4,14 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.11.3 — 2026-11-06 — slot review round 3
+
+- 🧱 NEW-1: a successful instance-list call whose body is not a list (nor the `instances`/`results`/`data` wrapper holding one) is an error, never an empty account. `create_instance` refuses ("could not verify running instances"); `list_instances` and `budget_status` report the error.
+- ⏱️ NEW-2: `status_msg` is cut to 512 characters with a `[truncated]` marker BEFORE any regex; the masking patterns are literal-anchored with bounded quantifiers (64k letters + a token: from 25.9 s to under 0.2 s).
+- 🙈 NEW-3: masked case-insensitively: the value after token, api[-_]?key, key, secret, passw(or)?d, authorization or bearer followed by `=` or `:` (optional quotes/spaces, JSON form included), a bare `Bearer x`, URL userinfo (`ssh://user:pw@host`) and URL query strings. Over-masking is accepted.
+- 🧩 NEW-4: `list_instances` and `instance_details` no longer crash on a string `dph_total` or a non-dict list entry: the row stays, unknown fields are null, marked `unparsed`.
+- 🧪 `test_offline.py` 294 checks (T1–T4, 33 new; 28 fail on v1.11.2), `test_watchdog.py` 55.
+
 ## v1.11.2 — 2026-11-06 — slot review round 2
 
 - 💸 B1/B2: in the account-wide burn sum an instance whose `dph_total` is missing, null, non-numeric, NaN, infinite or negative counts at `max_dph` (the per-GPU cap), not $0 or its raw value. A negative price can no longer cancel a real one.
