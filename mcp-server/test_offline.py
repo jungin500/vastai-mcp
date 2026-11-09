@@ -19,11 +19,13 @@ os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 os.environ["VASTAI_MCP_CONSUMER"] = "master"  # v1.11: tests run as the master slot unless a check changes it
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
-def V1(insts, tok=None, success=True):
-    """v1.12: the `show instances-v1 --raw` envelope around a list of instances."""
-    insts = list(insts)
+def V1(insts, tok=None, success=True, total=None, fill=True):
+    """v1.12: the `show instances-v1 --raw` envelope around a list of instances. v1.12.1: a dict element
+    missing one of server.INSTANCE_KEYS gets it as None (same as absent for .get readers) unless
+    fill=False; total defaults to the page length."""
+    insts = [({**{k: None for k in server.INSTANCE_KEYS}, **i} if fill and isinstance(i, dict) else i) for i in insts]
     return {"success": success, "instances": insts, "instances_found": len(insts), "label_counts": {},
-            "next_token": tok, "total_instances": len(insts)}
+            "next_token": tok, "total_instances": len(insts) if total is None else total}
 _REAL_VASTAI_JSON = server._vastai_json
 _orig_vastai_json = server._vastai_json
 _real_limits = server._limits
@@ -551,7 +553,7 @@ check("(R5) healthy destroy is confirmed (destroyed True, ledger destroy, < 50 s
       o.get("destroyed") is True and [x["event"] for x in L] == ["destroy"] and clk["t"] < 50.0, (o, L, clk["t"]))
 server._now, server._sleep = real_now, real_sleep2
 # (R4) malformed list entries are skipped, not fatal
-bad_entries = ({"id": None}, {"id": "abc"}, {}, {"id": [1]}, "junk", None, {"id": 9, "label": "mcp-master-job"})
+bad_entries = ({"id": None}, {"id": "abc"}, {"id": "x2"}, {"id": [1]}, {"id": 9, "label": "mcp-master-job"})  # v1.12.1: non-dicts are a list error (see U5)
 destroy_world(0, "ok", gone_after=True, base=bad_entries)
 try:
     o = dst(9); ok = o.get("destroyed") is True and run_calls == [["destroy", "instance", "9", "-y"]]
@@ -735,7 +737,7 @@ made = acct([], credit=100, dph=0.2)
 _fj_acct = server._vastai_json
 server._vastai_json = lambda *a, timeout=20, **k: V1([None, "x", 7]) if a[:2] in (("show", "instances-v1"), ("show", "instances")) else _fj_acct(*a, timeout=timeout, **k)
 o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
-check("(R2) A: three non-dict entries fill the account ceiling", o.get("refused") and "account-wide ceiling" in o["reason"] and not made, o)
+check("(R2) A: v1.12.1: non-dict entries -> list error -> create refused", o.get("refused") and "could not verify" in o["reason"] and not made, o)
 # (R3) C1: status_msg masked for every instance
 for lbl in ("mcp-hearth-a", "mcp-master-a", "job"):
     SECRET["status_msg"] = "pull https://h.example/x?token=abc&u=1 done; password=hunter2 api_key=zzz"
@@ -794,12 +796,15 @@ for raw, sec in (("Token: tk111", "tk111"), ("API-KEY: ak222", "ak222"), ("Autho
 # (T4) NEW-4: a string dph_total or a non-dict entry does not crash the read tools
 server._vastai_json = lambda *a, timeout=20, **_kw: V1([{"id": 1, "label": "job", "dph_total": "0.3"}, "junk", None, {"id": 2, "dph_total": 0.25}])
 try:
-    rows = li_fn(); ok = (len(rows) == 4 and rows[0]["price_per_hour"] is None and rows[0].get("unparsed")
-                          and rows[1].get("unparsed") and rows[2].get("unparsed") and rows[3]["price_per_hour"] == 0.25
-                          and not rows[3].get("unparsed"))
+    rows = li_fn(); ok = (len(rows) == 1 and rows[0].get("error") == "could not list instances"
+                          and "not an object" in rows[0].get("detail", ""))
 except Exception as e:
     rows, ok = repr(e), False
-check("(T4) NEW-4: list_instances keeps every row, unknown fields null, marked unparsed", ok, rows)
+check("(T4) v1.12.1: a non-dict entry makes list_instances an error row, never a partial list", ok, rows)
+server._vastai_json = lambda *a, timeout=20, **_kw: V1([{"id": 1, "label": "job", "dph_total": "0.3"}, {"id": 2, "dph_total": 0.25}])
+rows = li_fn()
+check("(T4) NEW-4: a string dph_total does not crash list_instances (null, unparsed)",
+      len(rows) == 2 and rows[0]["price_per_hour"] is None and rows[0].get("unparsed") and rows[1]["price_per_hour"] == 0.25, rows)
 server._vastai_json = lambda *a, timeout=20, **_kw: {"id": 3, "label": "job", "dph_total": "abc", "actual_status": "running"}
 try:
     d = det(3); ok = d.get("found") and d["price_per_hour"] is None and d.get("unparsed") and d["status"] == "running"
@@ -823,7 +828,7 @@ def _pages(pages, rc=0, err=""):
     server._run = fr
     return calls
 # (U1) pagination: three pages joined in order, the token passed with --next-token
-calls = _pages({None: V1([{"id": 1}], "t2"), "t2": V1([{"id": 2}], "t3"), "t3": V1([{"id": 3, "label": "mcp-master-a", "dph_total": 0.3, "actual_status": "running", "status_msg": "ok"}])})
+calls = _pages({None: V1([{"id": 1}], "t2", total=3), "t2": V1([{"id": 2}], "t3", total=3), "t3": V1(total=3, insts=[{"id": 3, "label": "mcp-master-a", "dph_total": 0.3, "actual_status": "running", "status_msg": "ok"}])})
 L = server._instances_list()
 check("(U1) v1.12: pages followed until next_token is null", [i["id"] for i in L] == [1, 2, 3] and len(calls) == 3, (L, calls))
 check("(U1) v1.12: --next-token passes the token, --raw on every page", calls[1][2:4] == ["--next-token", "t2"] and all(c[-1] == "--raw" for c in calls), calls)
@@ -863,6 +868,82 @@ except RuntimeError as e: msg = str(e)
 check("(U4) v1.12: error keeps the last traceback line", "ConnectionError: HTTPSConnectionPool" in msg and "last:" in msg, msg)
 check("(U4) v1.12: error message is masked", "SEKRIT1" not in msg and "[MASKED]" in msg, msg)
 check("(U4) v1.12: error message has no newline", "\n" not in msg, msg)
+# (U5) v1.12.1 review r1: fail closed on short, inconsistent or schema-changed listings
+def _raises(fn):
+    try: fn(); return ""
+    except RuntimeError as e: return str(e) or "raised"
+R = lambda: server._instances_list()
+_pages({None: V1([], total=3)})
+check("(U5) M1: empty success page with total_instances=3 -> error", "total_instances=3" in _raises(R))
+calls = _pages({None: V1([{"id": 1}], "t2", total=3), "t2": V1([{"id": 2}], None, total=3)})
+m = _raises(R)
+check("(U5) M1: short listing (2 of 3) -> re-run once, then error", "inconsistent twice" in m and len(calls) == 4, (m, calls))
+_pages({None: {**V1([{"id": 1}]), "instances_found": 2}})
+check("(U5) M1: instances_found != page length -> error", "instances_found" in _raises(R))
+_pages({None: {k: v for k, v in V1([]).items() if k != "total_instances"}})
+check("(U5) M1: total_instances missing -> error", "total_instances" in _raises(R))
+seq = [V1([{"id": 1}], None, total=2), V1([{"id": 1}, {"id": 2}], None, total=2)]
+def fr_change(args, timeout=20):
+    return _sp12.CompletedProcess(args, 0, _j12.dumps(seq.pop(0)), "")
+server._run = fr_change
+L = server._instances_list()
+check("(U5) M1: a mid-paging change is retried once and then accepted", [i["id"] for i in L] == [1, 2] and not seq, L)
+_pages({None: V1([{"id": 1, "label": "x", "dph_total": 0.1}], fill=False)})
+check("(U5) M2: element lacking actual_status -> error", "actual_status" in _raises(R))
+_pages({None: V1([{"id": 1, "actual_status": "running", "dph_total": 0.1}], fill=False)})
+check("(U5) M2: element lacking label -> error (never 'unmanaged')", "label" in _raises(R))
+_pages({None: V1([{"id": 1}, "junk"])})
+check("(U5) M2: non-dict element -> error", "not an object" in _raises(R))
+_pages({None: V1([{"id": 1, "label": None, "actual_status": None, "dph_total": None}], fill=False)})
+check("(U5) M2: keys present with null values are accepted", [i["id"] for i in R()] == [1])
+_pages({None: V1([{"id": 7}], "t2", total=2), "t2": V1([{"id": 7}], None, total=2)})
+check("(U5) m3: the same id on two pages -> error", "listed twice" in _raises(R))
+calls = _pages({None: V1([{"id": 1}], "t2", total=2), "t2": V1([{"id": 2}], "", total=2)})
+check("(U5) m7: next_token '' on the last page is the end when the count matches", [i["id"] for i in R()] == [1, 2] and len(calls) == 2, calls)
+_pages({None: V1([{"id": 1}], "", total=5)})
+check("(U5) m7: next_token '' with a short count -> error", "total_instances=5" in _raises(R))
+def fr_p2(args, timeout=20):
+    if "--next-token" in args: return _sp12.CompletedProcess(args, 1, "", "Traceback\nConnectionError: boom")
+    return _sp12.CompletedProcess(args, 0, _j12.dumps(V1([{"id": 1}], "t2", total=2)), "")
+server._run = fr_p2
+m = _raises(R)
+check("(U5) m6: page 1 ok, page 2 rc=1 -> error, never the page-1 list", "ConnectionError: boom" in m, m)
+check("(U5) m2: the token is not in the message", "t2" not in m.replace("rc=", ""), m)
+_pages({None: "failed: 401 unauthorized"})
+m = _raises(R)
+check("(U5) m1: exit 0 with non-JSON stdout names the text", "401 unauthorized" in m and "not JSON" in m, m)
+long_tok = "A" * 400
+def fr_long(args, timeout=20):
+    if "--next-token" in args: return _sp12.CompletedProcess(args, 1, "", "DEPRECATED: x\nTraceback\nRealCause: the exception")
+    return _sp12.CompletedProcess(args, 0, _j12.dumps(V1([{"id": 1}], long_tok, total=2)), "")
+server._run = fr_long
+m = _raises(R)
+check("(U5) m2: with a 400-char token the cause sits inside the 600-char ledger cap", "RealCause" in f"list failed: RuntimeError: {m}"[:600] and long_tok not in m, m)
+clk12 = {"t": 0.0}
+real_now12, real_sleep12 = server._now, server._sleep
+server._now = lambda: clk12["t"]; server._sleep = lambda x: clk12.__setitem__("t", clk12["t"] + x)
+def fr_slow(args, timeout=20):
+    clk12["t"] += timeout
+    tok = args[args.index("--next-token") + 1] if "--next-token" in args else None
+    return _sp12.CompletedProcess(args, 0, _j12.dumps(V1([{"id": len(tok or "")}], (tok or "") + "x", total=99)), "")
+server._run = fr_slow
+m = _raises(R)
+check(f"(U5) m5: default listing is bounded by LIST_DEADLINE_S ({server.LIST_DEADLINE_S} s)",
+      "deadline passed" in m and clk12["t"] <= server.LIST_DEADLINE_S + 0.01, (m, clk12["t"]))
+server._now, server._sleep = real_now12, real_sleep12
+# (U5) m6: destroy_instance when page 2 fails -> could not list, no CLI destroy
+cli12 = []
+def fr_d(args, timeout=20):
+    cli12.append(list(args))
+    if "--next-token" in args: return _sp12.CompletedProcess(args, 1, "", "ConnectionError: p2")
+    if args[:2] == ["show", "instances-v1"]:
+        return _sp12.CompletedProcess(args, 0, _j12.dumps(V1([{"id": 9, "label": "mcp-master-job"}], "t2", total=2)), "")
+    return _sp12.CompletedProcess(args, 0, "destroying", "")
+server._run = fr_d; server._vastai_json = _REAL_VASTAI_JSON
+_sl12 = server._sleep; server._sleep = lambda x: None
+o = dst(9); server._sleep = _sl12
+check("(U5) m6: destroy with a page-2 failure -> could not list, no CLI destroy",
+      o.get("destroyed") is False and "could not list" in o.get("error", "") and not any(c[0] == "destroy" for c in cli12), (o, cli12))
 server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
 
 print("FAILED" if fails else "ALL PASS", fails)

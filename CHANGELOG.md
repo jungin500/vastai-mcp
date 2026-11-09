@@ -4,6 +4,15 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.12.1 — 2026-11-09 — instance list fails closed on short, inconsistent or changed listings (review r1 of v1.12)
+
+- 🧱 A listing is complete only when its length equals the last page's `total_instances` (now required, an int) and every page's `instances_found` equals its length. A short or empty `success:true` list, or the same `id` on two pages, re-runs the whole listing once (rows can move during paging), then raises. `next_token: ""` is treated as the end; the count check guards it.
+- 🧱 Every element must be a dict with `id`, `label`, `actual_status`, `dph_total` present (values may be null); a non-dict or a missing key raises. `list_instances` no longer returns "unparsed" rows for non-dict entries; it returns an error row. `start_date` is not required (a missing one falls back to the ledger / first-seen age).
+- ⚠️ The v1 per-instance field set is still unconfirmed on a real, non-empty account (the live capture was empty). The v1.12 note "per the schema in `raw-captures/`" overstated this. The key check makes a change fail loudly instead of silently disabling the watchdog.
+- 🪵 Errors put the cause first and the command last, with `--next-token` replaced by `<token>` and the command capped at 80 chars, so the 600-char ledger cap never cuts the exception. Exit 0 with non-JSON stdout (e.g. `failed: 401 unauthorized`) now names the masked text. The watchdog masks `{e}` for every exception type.
+- ⏱️ The whole listing has a deadline: `LIST_DEADLINE_S` 45 s for the MCP tools, 120 s for the watchdog.
+- 🧪 `test_offline.py` 330 checks (U5: empty/short listing, instances_found mismatch, missing total, mid-paging retry, missing label/actual_status, non-dict, duplicate id, `""` token, page-2 failure, token-free message, cause inside 600 chars, exit-0 non-JSON, deadline, destroy on page-2 failure). `test_watchdog.py` 57 (H: page-2 failure exits 2 with no destroy, masked).
+
 ## v1.12 — 2026-11-09 — instance list on `show instances-v1`, failure cause logged
 
 From 15:50 to 19:53 KST the watchdog failed 25 runs in a row with "could not list instances". The cause was a Vast.ai API/network outage, not a CLI change. The log showed only the DEPRECATED notice and the word "Traceback", never the exception. Agreed by the Master, 2026-11-09.

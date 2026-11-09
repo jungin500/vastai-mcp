@@ -171,7 +171,7 @@ def _vastai_json(*args, timeout=20, retries=2, deadline=None):
         if deadline is not None:
             remaining = deadline - _now()
             if remaining <= 0:
-                raise RuntimeError(f"`vastai {' '.join(args)}` not run: deadline passed")
+                raise RuntimeError(f"deadline passed [`vastai {_cmd_text(args)}` not run]")
             t = min(timeout, remaining)
         proc = _run([*args, "--raw"], timeout=t)
         if proc.returncode == 0:
@@ -179,11 +179,27 @@ def _vastai_json(*args, timeout=20, retries=2, deadline=None):
         if attempt < retries - 1:
             _sleep(1.5 if deadline is None else max(0.0, min(1.5, deadline - _now())))
             continue
-        raise RuntimeError(f"`vastai {' '.join(args)}` failed (rc={proc.returncode}): {_err_summary(proc.stderr or proc.stdout)}")
+        # v1.12.1 (r1 m2): the cause first, the (token-free, capped) command last, so a length cap
+        # on the message never cuts the exception.
+        raise RuntimeError(f"{_err_summary(proc.stderr or proc.stdout)} "
+                           f"[`vastai {_cmd_text(args)}` failed, rc={proc.returncode}]")
     txt = proc.stdout.strip()
     starts = [p for p in (txt.find("["), txt.find("{")) if p != -1]
     # strict=False: some `show instance --raw` payloads contain raw control chars
-    return json.loads(txt[min(starts):] if starts else txt, strict=False)
+    try:
+        return json.loads(txt[min(starts):] if starts else txt, strict=False)
+    except ValueError as e:  # v1.12.1 (r1 m1): exit 0 but not JSON, e.g. "failed: 401 unauthorized"
+        raise RuntimeError(f"stdout is not JSON: {_err_summary(proc.stdout)} ({type(e).__name__}) "
+                           f"[`vastai {_cmd_text(args)}` exit 0]") from None
+
+
+def _cmd_text(args):
+    """v1.12.1: command text for error messages: a --next-token value is replaced, capped at 80."""
+    a = list(args)
+    for k in range(len(a) - 1):
+        if a[k] == "--next-token":
+            a[k + 1] = "<token>"
+    return " ".join(str(x) for x in a)[:80]
 
 
 INSTANCES_PAGE_CAP = 40  # v1.12: 40 pages x 25 = 1000 instances; more is an error, never a short list
@@ -201,10 +217,16 @@ def _err_summary(text):
     return f"{first} ... last: {_mask_msg(lines[-1][:300])}"
 
 
+INSTANCE_KEYS = ("id", "label", "actual_status", "dph_total")  # v1.12.1 (r1 M2): keys the consumers read
+LIST_DEADLINE_S = 45.0  # v1.12.1 (r1 m5): whole listing, all pages, for the MCP tools (client limit ~60 s)
+
+
 def _instances_page(raw):
-    """v1.12: one `show instances-v1 --raw` page -> (instances, next_token). Anything other than a
-    dict with success == true and a list under `instances` is an error (v1.11.3 rule: never an empty
-    account)."""
+    """v1.12: one `show instances-v1 --raw` page -> (instances, next_token, total_instances). Anything
+    other than a dict with success == true and a list under `instances` is an error (v1.11.3 rule: never
+    an empty account). v1.12.1: total_instances must be an int, instances_found (when present) must equal
+    the page length, every element must be a dict carrying INSTANCE_KEYS (values may be null); a
+    next_token of "" means end of list (the caller's total check guards it)."""
     if not isinstance(raw, dict):
         raise RuntimeError(f"instance list body is not a list ({type(raw).__name__}: {_mask_msg(str(raw)[:80])})")
     if raw.get("success") is not True:
@@ -214,31 +236,63 @@ def _instances_page(raw):
     if not isinstance(insts, list):
         raise RuntimeError(f"instance list body is not a list (instances: {type(insts).__name__})")
     tok = raw.get("next_token")
-    if tok is not None and (not isinstance(tok, str) or not tok):
+    if tok is not None and not isinstance(tok, str):
         raise RuntimeError(f"instance list next_token is not a string ({type(tok).__name__})")
-    return insts, tok
+    total = raw.get("total_instances")
+    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+        raise RuntimeError(f"instance list total_instances is not a count ({type(total).__name__})")
+    found = raw.get("instances_found")
+    if found is not None and found != len(insts):
+        raise RuntimeError(f"instance list instances_found={found!r} but the page has {len(insts)}")
+    for n, el in enumerate(insts):
+        if not isinstance(el, dict):
+            raise RuntimeError(f"instance list element {n} is not an object ({type(el).__name__})")
+        missing = [k for k in INSTANCE_KEYS if k not in el]
+        if missing:
+            raise RuntimeError(f"instance list element {n} lacks {','.join(missing)} (schema changed?)")
+    return insts, (tok or None), total
 
 
-def _instances_list(deadline=None):
-    """v1.12: every instance of the account via `vastai show instances-v1 --raw`, following next_token
-    (`--next-token`) up to INSTANCES_PAGE_CAP pages. A list, or an exception. The instance objects are
-    the same as `show instance` / the old `show instances` (raw-captures/instances_show-instances-v1.
-    schema.json), so they are returned unchanged; a stderr notice on exit 0 is ignored."""
-    out, tok, seen = [], None, set()
+def _instances_list_once(deadline, timeout):
+    out, tok, seen, ids = [], None, set(), set()
     for _ in range(INSTANCES_PAGE_CAP):
         cmd = ("show", "instances-v1") + (("--next-token", tok) if tok else ())
-        if deadline is None:
-            raw = _vastai_json(*cmd)
-        else:
-            raw = _vastai_json(*cmd, timeout=DESTROY_CALL_TIMEOUT_S, deadline=deadline)
-        insts, tok = _instances_page(raw)
+        raw = _vastai_json(*cmd, timeout=timeout, deadline=deadline)
+        insts, tok, total = _instances_page(raw)
+        for el in insts:
+            k = str(el.get("id"))
+            if k in ids:
+                return None, f"instance id {_mask_msg(k[:40])} listed twice"
+            ids.add(k)
         out.extend(insts)
         if tok is None:
-            return out
+            if len(out) != total:
+                return None, f"listed {len(out)} instances but total_instances={total}"
+            return out, None
         if tok in seen:
             raise RuntimeError("instance list next_token repeated")
         seen.add(tok)
     raise RuntimeError(f"instance list has more than {INSTANCES_PAGE_CAP} pages")
+
+
+def _instances_list(deadline=None, timeout=None):
+    """v1.12: every instance of the account via `vastai show instances-v1 --raw`, following next_token
+    (`--next-token`) up to INSTANCES_PAGE_CAP pages. A list, or an exception; a stderr notice on exit 0
+    is ignored. v1.12.1: the listing must be complete and consistent (count == total_instances of the
+    last page, no id twice); otherwise it is re-run once (rows can move during paging), then an error.
+    Without a deadline the whole call is bounded by LIST_DEADLINE_S. The per-instance field set of the
+    v1 list is NOT yet confirmed on a real non-empty account; INSTANCE_KEYS makes a change fail loudly."""
+    if deadline is None:
+        deadline = _now() + LIST_DEADLINE_S
+        timeout = 20 if timeout is None else timeout
+    elif timeout is None:
+        timeout = DESTROY_CALL_TIMEOUT_S
+    why = None
+    for _attempt in range(2):
+        out, why = _instances_list_once(deadline, timeout)
+        if out is not None:
+            return out
+    raise RuntimeError(f"instance list inconsistent twice: {why}")
 
 
 def _ledger(event, **kw):

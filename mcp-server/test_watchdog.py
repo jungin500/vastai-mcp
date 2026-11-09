@@ -213,7 +213,8 @@ for lbl in ("mcp-limenet-job", "mcp-legacy"):
     state = {"present": True}; cli = []
     def fj(*a, **k):
         if a[:1] == ("show",) and a[1].startswith("instances"):
-            return {"success": True, "instances": [inst(51, lbl, 61)] if state["present"] else [], "next_token": None}
+            L = [dict(inst(51, lbl, 61), actual_status="running", dph_total=0.3)] if state["present"] else []
+            return {"success": True, "instances": L, "next_token": None, "total_instances": len(L), "instances_found": len(L)}
         raise AssertionError(a)
     def fr(args, timeout=20):
         cli.append(list(args))
@@ -240,5 +241,24 @@ check("G v1.12 list failure logs type + last traceback line on one line, masked"
       and "SEKRIT2" not in LOG(), LOG())
 server._vastai_json = server._run = _no_api
 
+# v1.12.1 (review r1 m6): page 1 lists an over-lifetime mcp- instance, page 2 fails -> exit 2, nothing destroyed
+import json as _j
+setup([], [cre(61, 60)])
+server._instances_list, server._vastai_json = _REAL_LIST, _REAL_VJ
+cli2 = []
+def fr2(args, timeout=20):
+    cli2.append(list(args))
+    if args[:2] == ["destroy", "instance"]: return subprocess.CompletedProcess(args, 0, "destroying", "")
+    if "--next-token" in args: return subprocess.CompletedProcess(args, 1, "", "Traceback\nOSError: page two down key=SEKRIT3")
+    body = {"success": True, "instances": [dict(inst(61, "mcp-x", 90), actual_status="running", dph_total=0.3)],
+            "next_token": "p2", "total_instances": 2, "instances_found": 1}
+    return subprocess.CompletedProcess(args, 0, _j.dumps(body), "")
+server._run = fr2
+_sl = server.time.sleep; server.time.sleep = lambda *_: None
+rc, _ = go(); server.time.sleep = _sl
+check("H v1.12.1 page-2 failure: exit 2, no destroy, cause logged masked",
+      rc == 2 and not any(c[:2] == ["destroy", "instance"] for c in cli2) and "page two down" in LOG() and "SEKRIT3" not in LOG(),
+      (rc, cli2, LOG()[-300:]))
+server._vastai_json = server._run = _no_api
 print(f"\n{'ALL PASS' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

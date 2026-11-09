@@ -40,6 +40,7 @@ HEARTBEAT_PATH = WSTATE / "watchdog.heartbeat"
 SEEN_PATH = WSTATE / "watchdog-seen.json"
 FAILS_PATH = WSTATE / "watchdog-fails.json"
 FAIL_ALERT_AFTER = 3          # consecutive failed runs before an alert
+WATCHDOG_LIST_DEADLINE_S = 120.0  # v1.12.1: whole listing (all pages); launchd has no 60 s client limit
 MIN_START = 1577836800.0      # 2020-01-01T00:00:00Z: an earlier start_date is bogus
 FUTURE_SLACK = 60.0           # a start more than 60 s in the future is bogus
 LEDGER_SLACK = 300.0          # a start more than 5 min before the ledger create ts is bogus
@@ -255,9 +256,9 @@ def run(argv=None):
             _heartbeat("failed", reason="vastai not on PATH", consecutive_failures=n)
             return 2
         try:
-            insts = server._instances_list()
+            insts = server._instances_list(server._now() + WATCHDOG_LIST_DEADLINE_S)
         except Exception as e:
-            err = " ".join(f"{type(e).__name__}: {e}".split())  # one log line; message already masked
+            err = " ".join(f"{type(e).__name__}: {server._mask_msg(str(e))}".split())  # one log line, masked (r1 m4)
             server._ledger("watchdog_failed", reason=f"list failed: {err}"[:600])
             _log(f"exit 2: could not list instances: {err}"[:900])
             print(f"API failure: could not list instances: {err}")
