@@ -43,3 +43,11 @@
   every run exit 2, logged only to a file nobody reads.
 - **Generalises to:** a scheduled job must be tested under the scheduler's environment (`env -i PATH=<the plist's PATH>`),
   and a backstop that fails must write somewhere a reader checks (v1.10.1: `state/watchdog.alert` + heartbeat).
+
+## 2026-11-09 — The log kept the first line of the error, and the first line was noise
+- **Failure:** 25 watchdog runs in a row (15:50–19:53 KST) logged `could not list instances: ... failed: DEPRECATED: ...
+  Traceback (most recent call last): File ...`, cut at 400/300 characters. The exception line, which named the cause
+  (an API/network outage), was never written, so the outage first looked like a CLI deprecation.
+- **Generalises to:** for a failing child process, log the LAST non-empty stderr line (a traceback's last line is the
+  exception), masked, on one line. Never log only a prefix of stderr. Test it with a fake stderr whose first line is noise
+  (`test_watchdog.py` G, `test_offline.py` U4).

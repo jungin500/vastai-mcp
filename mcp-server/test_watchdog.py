@@ -13,6 +13,7 @@ os.environ["VASTAI_WATCHDOG_STATE"] = str(d / "wstate")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server, watchdog  # noqa: E402
 _REAL_LIST, _REAL_WD_DESTROY = server._instances_list, server.watchdog_destroy
+_REAL_VJ = server._vastai_json
 
 def _no_api(*a, **k): raise AssertionError("real API reached")
 server._run = _no_api; server._vastai_json = _no_api
@@ -212,7 +213,7 @@ for lbl in ("mcp-limenet-job", "mcp-legacy"):
     state = {"present": True}; cli = []
     def fj(*a, **k):
         if a[:1] == ("show",) and a[1].startswith("instances"):
-            return [inst(51, lbl, 61)] if state["present"] else []
+            return {"success": True, "instances": [inst(51, lbl, 61)] if state["present"] else [], "next_token": None}
         raise AssertionError(a)
     def fr(args, timeout=20):
         cli.append(list(args))
@@ -223,6 +224,20 @@ for lbl in ("mcp-limenet-job", "mcp-legacy"):
     check(f"E real watchdog_destroy destroys {lbl} past its lifetime via the CLI, confirmed by re-list",
           rc == 0 and cli == [["destroy", "instance", "51", "-y"]] and "destroy" in ledger_events() and not state["present"],
           (rc, cli, ledger_events()))
+server._vastai_json = server._run = _no_api
+
+# v1.12: the watchdog logs the exception type and the LAST traceback line on one line, masked
+setup([], [])
+server._instances_list, server._vastai_json = _REAL_LIST, _REAL_VJ
+tb = ("DEPRECATED: `vastai show instances` will be removed\nTraceback (most recent call last):\n  File \"y\", line 2\n"
+      "requests.exceptions.ConnectionError: Max retries exceeded token=SEKRIT2")
+server._run = lambda args, timeout=20: subprocess.CompletedProcess(args, 1, "", tb)
+import time as _tm; _sl = server.time.sleep; server.time.sleep = lambda *_: None
+rc, _ = go(); server.time.sleep = _sl
+lines = [l for l in LOG().splitlines() if "could not list" in l]
+check("G v1.12 list failure logs type + last traceback line on one line, masked",
+      rc == 2 and len(lines) == 1 and "RuntimeError:" in lines[0] and "ConnectionError: Max retries exceeded" in lines[0]
+      and "SEKRIT2" not in LOG(), LOG())
 server._vastai_json = server._run = _no_api
 
 print(f"\n{'ALL PASS' if not fails else f'{fails} FAILED'}")

@@ -179,34 +179,66 @@ def _vastai_json(*args, timeout=20, retries=2, deadline=None):
         if attempt < retries - 1:
             _sleep(1.5 if deadline is None else max(0.0, min(1.5, deadline - _now())))
             continue
-        raise RuntimeError(f"`vastai {' '.join(args)}` failed: {(proc.stderr or proc.stdout).strip()[:400]}")
+        raise RuntimeError(f"`vastai {' '.join(args)}` failed (rc={proc.returncode}): {_err_summary(proc.stderr or proc.stdout)}")
     txt = proc.stdout.strip()
     starts = [p for p in (txt.find("["), txt.find("{")) if p != -1]
     # strict=False: some `show instance --raw` payloads contain raw control chars
     return json.loads(txt[min(starts):] if starts else txt, strict=False)
 
 
+INSTANCES_PAGE_CAP = 40  # v1.12: 40 pages x 25 = 1000 instances; more is an error, never a short list
+
+
+def _err_summary(text):
+    """v1.12: first and LAST non-empty line of a CLI failure (a Python traceback's last line is the
+    exception), each masked; a DEPRECATED notice on line 1 no longer hides the cause."""
+    lines = [l.strip() for l in str(text or "").splitlines() if l.strip()]
+    if not lines:
+        return "(no output)"
+    first = _mask_msg(lines[0][:200])
+    if len(lines) == 1:
+        return first
+    return f"{first} ... last: {_mask_msg(lines[-1][:300])}"
+
+
+def _instances_page(raw):
+    """v1.12: one `show instances-v1 --raw` page -> (instances, next_token). Anything other than a
+    dict with success == true and a list under `instances` is an error (v1.11.3 rule: never an empty
+    account)."""
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"instance list body is not a list ({type(raw).__name__}: {_mask_msg(str(raw)[:80])})")
+    if raw.get("success") is not True:
+        raise RuntimeError(f"instance list success={raw.get('success')!r} "
+                           f"({_mask_msg(str(raw.get('error') or raw.get('msg') or '')[:120])})")
+    insts = raw.get("instances")
+    if not isinstance(insts, list):
+        raise RuntimeError(f"instance list body is not a list (instances: {type(insts).__name__})")
+    tok = raw.get("next_token")
+    if tok is not None and (not isinstance(tok, str) or not tok):
+        raise RuntimeError(f"instance list next_token is not a string ({type(tok).__name__})")
+    return insts, tok
+
+
 def _instances_list(deadline=None):
-    """v1.11.3: a list, or an exception. A successful call whose body is not a list (nor the documented
-    wrapper dict holding one under instances/results/data) is an error, never an empty account."""
-    last_exc = None
-    for cmd in (("show", "instances-v1"), ("show", "instances")):
-        try:
-            if deadline is None:
-                raw = _vastai_json(*cmd)
-            else:
-                raw = _vastai_json(*cmd, timeout=DESTROY_CALL_TIMEOUT_S, deadline=deadline)
-        except Exception as e:
-            last_exc = e
-            continue
-        if isinstance(raw, list):
-            return raw
-        if isinstance(raw, dict):
-            for k in ("instances", "results", "data"):
-                if isinstance(raw.get(k), list):
-                    return raw[k]
-        last_exc = RuntimeError(f"instance list body is not a list ({type(raw).__name__}: {str(raw)[:80]})")
-    raise last_exc if last_exc is not None else RuntimeError("instance list unavailable")
+    """v1.12: every instance of the account via `vastai show instances-v1 --raw`, following next_token
+    (`--next-token`) up to INSTANCES_PAGE_CAP pages. A list, or an exception. The instance objects are
+    the same as `show instance` / the old `show instances` (raw-captures/instances_show-instances-v1.
+    schema.json), so they are returned unchanged; a stderr notice on exit 0 is ignored."""
+    out, tok, seen = [], None, set()
+    for _ in range(INSTANCES_PAGE_CAP):
+        cmd = ("show", "instances-v1") + (("--next-token", tok) if tok else ())
+        if deadline is None:
+            raw = _vastai_json(*cmd)
+        else:
+            raw = _vastai_json(*cmd, timeout=DESTROY_CALL_TIMEOUT_S, deadline=deadline)
+        insts, tok = _instances_page(raw)
+        out.extend(insts)
+        if tok is None:
+            return out
+        if tok in seen:
+            raise RuntimeError("instance list next_token repeated")
+        seen.add(tok)
+    raise RuntimeError(f"instance list has more than {INSTANCES_PAGE_CAP} pages")
 
 
 def _ledger(event, **kw):

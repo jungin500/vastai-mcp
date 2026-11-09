@@ -257,9 +257,10 @@ def run(argv=None):
         try:
             insts = server._instances_list()
         except Exception as e:
-            server._ledger("watchdog_failed", reason=f"list failed: {e}"[:200])
-            _log(f"exit 2: could not list instances: {e}"[:300])
-            print(f"API failure: could not list instances: {e}")
+            err = " ".join(f"{type(e).__name__}: {e}".split())  # one log line; message already masked
+            server._ledger("watchdog_failed", reason=f"list failed: {err}"[:600])
+            _log(f"exit 2: could not list instances: {err}"[:900])
+            print(f"API failure: could not list instances: {err}")
             n = _record_run(True)
             _heartbeat("failed", reason="list failed", consecutive_failures=n)
             return 2

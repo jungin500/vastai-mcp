@@ -4,6 +4,17 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.12 — 2026-11-09 — instance list on `show instances-v1`, failure cause logged
+
+From 15:50 to 19:53 KST the watchdog failed 25 runs in a row with "could not list instances". The cause was a Vast.ai API/network outage, not a CLI change. The log showed only the DEPRECATED notice and the word "Traceback", never the exception. Agreed by the Master, 2026-11-09.
+
+- 📄 `_instances_list` uses only `vastai show instances-v1 --raw`, with no fallback to the deprecated `show instances`. It follows `next_token` with `--next-token` for at most `INSTANCES_PAGE_CAP` (40) pages; more pages, or a repeated token, is an error, never a short list. Instance objects pass through unchanged: per the schema in `raw-captures/`, they are the `show instance` objects (`label`, `dph_total`, `actual_status`, `status_msg`, ...).
+- 🧱 A page is accepted only when it is a dict with `success` exactly `true`, `instances` a list, and `next_token` null or a non-empty string. Everything else is an error, including a bare list or the old `results`/`data` wrappers (keeps the v1.11.3 rule).
+- 🔇 On exit 0 with parseable stdout, stderr (the DEPRECATED notice, warnings) is ignored.
+- 🪵 A CLI failure keeps the first AND the last non-empty line (`... last: <exception>`), each one masked by `_mask_msg`. The watchdog logs `<ExceptionType>: <message>` on one line (cap 900 chars; 600 in the ledger).
+- 🧪 `test_offline.py` 311 checks (U1–U4 new: pagination, page cap, repeated token, success=false/missing/"true", bare list, non-list, bad token, unparseable stdout, stderr noise, last line masked). Every instance-list mock now returns the v1 envelope. `test_watchdog.py` 56 (G: one-line log with the last traceback line, masked). Before the fix, G and the offline suite fail.
+- ⚠️ This takes effect only after JungIn reloads the running MCP server and the watchdog launch agent `dev.dailylime.vastai-watchdog` (OI-10). The live account had 0 instances, so the per-instance v1 fields are confirmed from the schema capture only, not from a live non-empty page.
+
 ## v1.11.3 — 2026-11-06 — slot review round 3
 
 - 🧱 NEW-1: a successful instance-list call whose body is not a list (nor the `instances`/`results`/`data` wrapper holding one) is an error, never an empty account. `create_instance` refuses ("could not verify running instances"); `list_instances` and `budget_status` report the error.

@@ -19,6 +19,11 @@ os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 os.environ["VASTAI_MCP_CONSUMER"] = "master"  # v1.11: tests run as the master slot unless a check changes it
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
+def V1(insts, tok=None, success=True):
+    """v1.12: the `show instances-v1 --raw` envelope around a list of instances."""
+    insts = list(insts)
+    return {"success": success, "instances": insts, "instances_found": len(insts), "label_counts": {},
+            "next_token": tok, "total_instances": len(insts)}
 _REAL_VASTAI_JSON = server._vastai_json
 _orig_vastai_json = server._vastai_json
 _real_limits = server._limits
@@ -64,7 +69,7 @@ check("_run uses stdin=DEVNULL", seen_kw.get("stdin") is subprocess.DEVNULL)
 calls = []
 def fake_json(*args, timeout=20, **_kw):
     calls.append(args)
-    if args[:2] == ("show", "instances-v1"): return []
+    if args[:2] == ("show", "instances-v1"): return V1([])
     if args[:2] == ("search", "offers"): return [{"id": 123, "dph_base": 0.44, "storage_cost": 1.0, "gpu_name": "RTX 3090"}]
     if args[:2] == ("show", "user"): return {"credit": 100}
     raise AssertionError(args)
@@ -74,7 +79,7 @@ out = server.create_instance.fn(offer_id=123, disk_gb=10) if hasattr(server.crea
 check("uncached offer looked up, cap enforced", out.get("refused") and "exceeds" in out["reason"], out)
 check("lookup used search offers -n", any(c[:3] == ("search", "offers", "-n") for c in calls))
 server._OFFER_CACHE.clear()
-server._vastai_json = lambda *a, timeout=20, **_kw: [] if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {}
+server._vastai_json = lambda *a, timeout=20, **_kw: (V1([]) if a[:2] == ("show", "instances-v1") else []) if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {}
 out = server.create_instance.fn(offer_id=999, disk_gb=10) if hasattr(server.create_instance, "fn") else server.create_instance(offer_id=999)
 check("unknown offer refused with lookup reason", out.get("refused") and "looked up by id" in out["reason"], out)
 
@@ -100,7 +105,7 @@ def world(instances=(), credit=100, offer_dph=0.20, fail=()):
     def fj(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")):
             if "instances" in fail: raise RuntimeError("api down")
-            return list(instances)
+            return V1(instances)
         if args[:2] == ("show", "user"):
             if "user" in fail: raise RuntimeError("api down")
             return {"credit": credit}
@@ -198,7 +203,7 @@ for st in (None, "scheduling", "exited", "stopped", "offline", "loading", "creat
 def race(use_lock):
     created = []
     def fj(*args, timeout=20, **_kw):
-        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [{"id": c, "actual_status": None, "label": "mcp-master-job"} for c in list(created)]
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return V1([{"id": c, "actual_status": None, "label": "mcp-master-job"} for c in list(created)])
         if args[:2] == ("show", "user"): return {"credit": 100}
         if args[0] == "create":
             time.sleep(0.3); created.append(len(created) + 1000); return {"success": True, "new_contract": created[-1]}
@@ -230,7 +235,7 @@ for bad in (0, -1, 501, True, 10.5, "10"):
     check(f"(4) disk_gb={bad!r} refused before any API call", o.get("refused") and "disk_gb" in o["reason"], o)
 # (5) price from API only
 check("(5) price_per_hour parameter removed", "price_per_hour" not in inspect.signature(create).parameters)
-world(); server._vastai_json = lambda *a, timeout=20, **_kw: [] if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {"credit": 100}
+world(); server._vastai_json = lambda *a, timeout=20, **_kw: (V1([]) if a[:2] == ("show", "instances-v1") else []) if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {"credit": 100}
 o = create(offer_id=555, disk_gb=10); check("(5) price unknown -> refused", o.get("refused") and "price" in o["reason"], o)
 for badoffer in ({"id": 7, "dph_base": float("nan")}, {"id": 7, "dph_base": 0, "dph_total": 0}, {"id": 7, "dph_base": "x"}, {"id": 7, "dph_base": float("inf")}):
     world(); server._OFFER_CACHE[7] = badoffer
@@ -248,7 +253,7 @@ o = sf(gpu_name="", region=""); check("(6) empty gpu_name/region = no filter", n
 # (7) allowed create
 cargs = []
 def fj7(*args, timeout=20, **_kw):
-    if args[:2] in (("show", "instances-v1"), ("show", "instances")): return []
+    if args[:2] in (("show", "instances-v1"), ("show", "instances")): return V1([])
     if args[:2] == ("show", "user"): return {"credit": 100}
     if args[0] == "create": cargs.append(args); return {"success": True, "new_contract": 4242, "instance_api_key": "SECRET"}
     raise AssertionError(args)
@@ -273,7 +278,7 @@ def run_factory(listed):
     def fr(args, timeout=20):
         calls.append(list(args))
         if args[:2] == ["create", "instance"]: return _sp.CompletedProcess(args, 124, "", "timed out")
-        if args[:2] in (["show", "instances-v1"], ["show", "instances"]): return _sp.CompletedProcess(args, 0, json.dumps(listed), "")
+        if args[:2] in (["show", "instances-v1"], ["show", "instances"]): return _sp.CompletedProcess(args, 0, json.dumps(V1(listed)), "")
         if args[:2] == ["show", "user"]: return _sp.CompletedProcess(args, 0, json.dumps({"credit": 100}), "")
         raise AssertionError(args)
     return fr, calls
@@ -288,7 +293,7 @@ for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-master-t8"}], "
         def fr2(args, timeout=20, inner=inner, state=state):
             if args[:2] == ["create", "instance"]: state["n"] += 1
             if args[:2] in (["show", "instances-v1"], ["show", "instances"]) and state["n"] == 0:
-                calls.append(list(args)); return _sp.CompletedProcess(args, 0, "[]", "")
+                calls.append(list(args)); return _sp.CompletedProcess(args, 0, json.dumps(V1([])), "")
             return inner(args, timeout)
         server._run = fr2
     o = create(offer_id=7, disk_gb=10, label="t8", max_lifetime_minutes=30)
@@ -353,7 +358,7 @@ except TypeError:
 _gone = {"v": False}
 def _fj_gone(*args, timeout=20, **_kw):
     if args[:2] in (("show", "instances-v1"), ("show", "instances")):
-        return [] if _gone["v"] else [{"id": 9, "label": "mcp-master-job"}]
+        return V1([] if _gone["v"] else [{"id": 9, "label": "mcp-master-job"}])
     raise AssertionError(args)
 server._vastai_json = _fj_gone
 server._run = lambda args, timeout=20: run_calls.append(list(args)) or _gone.update(v=True) or _sp.CompletedProcess(args, 0, "destroying", "")
@@ -442,8 +447,8 @@ def destroy_world(rc, out, gone_after, base=({"id": 9, "label": "mcp-master-job"
         if args[:2] in (("show", "instances-v1"), ("show", "instances")):
             st["lists"] += 1
             if st["destroyed"] and relist_fails: raise RuntimeError("api down")
-            if st["destroyed"] and gone_after: return [i for i in base if not _sr_same(i)]
-            return list(base)
+            if st["destroyed"] and gone_after: return V1([i for i in base if not _sr_same(i)])
+            return V1(base)
         raise AssertionError(args)
     def fr(args, timeout=20):
         run_calls.append(list(args)); st["destroyed"] = True
@@ -477,7 +482,7 @@ def fj_flaky(*args, timeout=20, **_kw):
         if st["destroyed"]:
             st["n"] += 1
             if st["n"] <= 2: raise RuntimeError("api down")  # both CLI forms of the first re-list
-        return [{"id": 9, "label": "mcp-master-job"}]
+        return V1([{"id": 9, "label": "mcp-master-job"}])
     raise AssertionError(args)
 server._vastai_json = fj_flaky
 server._run = lambda args, timeout=20: st.update(destroyed=True) or _sp.CompletedProcess(args, 0, "ok", "")
@@ -501,7 +506,7 @@ def slow_cli(call_s, destroyed_visible=False):
         if args[0] == "destroy":
             st["destroyed"] = True
             return _sp.CompletedProcess(args, 0, "ok", "")
-        body = "[]" if (st["destroyed"] and destroyed_visible) else '[{"id": 9, "label": "mcp-master-job"}]'
+        body = json.dumps(V1([] if (st["destroyed"] and destroyed_visible) else [{"id": 9, "label": "mcp-master-job"}]))
         return _sp.CompletedProcess(args, 0, body, "")
     return st, fr
 # restore the real _vastai_json (earlier tests replaced it with fakes)
@@ -519,10 +524,10 @@ def fr_slow_relist(args, timeout=20):
         st["destroyed"] = True; clk["t"] += 1
         return _sp.CompletedProcess(args, 0, "ok", "")
     if not st["destroyed"]:
-        clk["t"] += 1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-master-job"}]', "")
+        clk["t"] += 1; return _sp.CompletedProcess(args, 0, json.dumps(V1([{"id": 9, "label": "mcp-master-job"}])), "")
     clk["t"] += min(15, timeout)
     return _sp.CompletedProcess(args, 124 if timeout < 15 else 0, "", "timed out") if timeout < 15 else \
-        _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-master-job"}]', "")
+        _sp.CompletedProcess(args, 0, json.dumps(V1([{"id": 9, "label": "mcp-master-job"}])), "")
 server._run = fr_slow_relist; open(server.LEDGER, "w").close()
 o = dst(9); L = ledger()
 check("(R5) slow re-lists: total <= 50 s", clk["t"] <= 50.0 + 1e-9, clk["t"])
@@ -534,7 +539,7 @@ def fr_burn(args, timeout=20):
     if args[0] == "destroy":
         st["destroyed"] = True; clk["t"] = 49.5
         return _sp.CompletedProcess(args, 0, "ok", "")
-    clk["t"] += 0.1; return _sp.CompletedProcess(args, 0, '[{"id": 9, "label": "mcp-master-job"}]', "")
+    clk["t"] += 0.1; return _sp.CompletedProcess(args, 0, json.dumps(V1([{"id": 9, "label": "mcp-master-job"}])), "")
 server._run = fr_burn; open(server.LEDGER, "w").close()
 o = dst(9)
 check("(R5) deadline passes -> 'could not confirm within 50 s', total <= 50 s",
@@ -600,7 +605,7 @@ for c in ("master", "limenet", "hearth"):
     def fjc(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")):
             # v1.11.1: two others (under the account-wide ceiling of 3): another consumer's and a legacy one
-            return [{"id": 1, "label": f"mcp-{o}-x"} for o in ("master", "limenet", "hearth") if o != c][:1] + [{"id": 2, "label": "mcp-legacy"}]
+            return V1([{"id": 1, "label": f"mcp-{o}-x"} for o in ("master", "limenet", "hearth") if o != c][:1] + [{"id": 2, "label": "mcp-legacy"}])
         if args[:2] == ("show", "user"): return {"credit": 100}
         if args[0] == "create": seen_args.append(args); return {"success": True, "new_contract": 77}
         raise AssertionError(args)
@@ -609,7 +614,7 @@ for c in ("master", "limenet", "hearth"):
     check(f"(S3) {c}: other consumers', legacy and foreign instances do not fill its slot; label mcp-{c}-j",
           o.get("created") is True and o["label"] == f"mcp-{c}-j" and seen_args and seen_args[0][seen_args[0].index("--label") + 1] == f"mcp-{c}-j", o)
     def fjfull(*args, timeout=20, **_kw):
-        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [{"id": 4, "label": f"mcp-{c}-old", "actual_status": "exited"}]
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return V1([{"id": 4, "label": f"mcp-{c}-old", "actual_status": "exited"}])
         if args[0] == "create": raise AssertionError("create must not be reached")
         return {"credit": 100}
     server._vastai_json = fjfull
@@ -644,7 +649,7 @@ destroy_world(0, "ok", gone_after=True, base=({"id": 9, "label": "mcp-hearth-job
 o = server.watchdog_destroy(9); check("(S5) watchdog_destroy needs no VASTAI_MCP_CONSUMER (launchd)", o.get("destroyed") is True, o)
 server._run = real_run; server._ssh = real_ssh
 # (S6) list_instances marks the owner of each row
-server._vastai_json = lambda *a, timeout=20, **_kw: [{"id": 1, "label": "mcp-master-a"}, {"id": 2, "label": "mcp-hearth-b"}, {"id": 3, "label": "mcp-x"}, {"id": 4, "label": "job"}, {"id": 5}]
+server._vastai_json = lambda *a, timeout=20, **_kw: V1([{"id": 1, "label": "mcp-master-a"}, {"id": 2, "label": "mcp-hearth-b"}, {"id": 3, "label": "mcp-x"}, {"id": 4, "label": "job"}, {"id": 5}])
 for c in (None, "limenet"):
     with_consumer(c)
     rows = li_fn()
@@ -656,7 +661,7 @@ def acct(listed, credit=100, dph=0.2):
     made = []
     server._OFFER_CACHE.clear(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": dph, "storage_cost": 0, "gpu_name": "X"}
     def fj(*args, timeout=20, **_kw):
-        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return [dict(x) for x in listed]
+        if args[:2] in (("show", "instances-v1"), ("show", "instances")): return V1([dict(x) for x in listed])
         if args[:2] == ("show", "user"): return {"credit": credit}
         if args[0] == "create": made.append(args); return {"success": True, "new_contract": 88}
         raise AssertionError(args)
@@ -684,7 +689,7 @@ det, cst, wfr = tool("instance_details"), tool("creation_status"), tool("wait_fo
 SECRET = {"public_ipaddr": "1.2.3.4", "direct_port_start": 40022, "ssh_host": "ssh9.vast.ai", "ssh_port": 1234,
           "actual_status": "running", "status_msg": "success, running http://1.2.3.4:8080/?token=abc"}
 def show(label):
-    server._vastai_json = lambda *a, timeout=20, **_kw: ([dict(SECRET, id=5, label=label)] if a[1].startswith("instances")
+    server._vastai_json = lambda *a, timeout=20, **_kw: (V1([dict(SECRET, id=5, label=label)]) if a[1].startswith("instances")
                                                           else dict(SECRET, id=5, label=label))
 for c, lbl, own in (("hearth", "mcp-master-a", False), ("hearth", "mcp-x", False), ("hearth", "job", False),
                     (None, "mcp-hearth-a", False), ("hearth", "mcp-hearth-a", True)):
@@ -728,7 +733,7 @@ check("(R1) B: valid prices still pass", o.get("created") is True and made, o)
 # (R2) A1: non-dict entries count toward the ceiling
 made = acct([], credit=100, dph=0.2)
 _fj_acct = server._vastai_json
-server._vastai_json = lambda *a, timeout=20, **k: [None, "x", 7] if a[:2] in (("show", "instances-v1"), ("show", "instances")) else _fj_acct(*a, timeout=timeout, **k)
+server._vastai_json = lambda *a, timeout=20, **k: V1([None, "x", 7]) if a[:2] in (("show", "instances-v1"), ("show", "instances")) else _fj_acct(*a, timeout=timeout, **k)
 o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
 check("(R2) A: three non-dict entries fill the account ceiling", o.get("refused") and "account-wide ceiling" in o["reason"] and not made, o)
 # (R3) C1: status_msg masked for every instance
@@ -768,9 +773,9 @@ for nm, body in (("error dict", {"error": "boom"}), ("None", None), ("string", "
     b = tool("budget_status")()
     check(f"(T1) NEW-1: list body {nm} -> budget_status reports the error", "error" in b, b)
 made = acct([{"id": 1, "label": "job"}], credit=100, dph=0.2)
-server._vastai_json = (lambda f: lambda *a, timeout=20, **k: {"instances": [{"id": 1, "label": "job"}]} if a[:2] in (("show", "instances-v1"), ("show", "instances")) else f(*a, timeout=timeout, **k))(server._vastai_json)
+server._vastai_json = (lambda f: lambda *a, timeout=20, **k: V1([{"id": 1, "label": "job"}]) if a[:2] in (("show", "instances-v1"), ("show", "instances")) else f(*a, timeout=timeout, **k))(server._vastai_json)
 o = create(offer_id=7, disk_gb=10, max_lifetime_minutes=30)
-check("(T1) NEW-1: the documented wrapper {instances: [...]} still works", o.get("created") is True and made, o)
+check("(T1) NEW-1: the v1 envelope {success: true, instances: [...]} works", o.get("created") is True and made, o)
 # (T2) NEW-2: bounded, linear masking
 t0 = _t.monotonic(); m = server._mask_msg("a" * 65536 + " token=SEKRIT"); dt = _t.monotonic() - t0
 check(f"(T2) NEW-2: 64k letters + token masked in {dt:.4f}s < 0.2s", dt < 0.2, dt)
@@ -787,7 +792,7 @@ for raw, sec in (("Token: tk111", "tk111"), ("API-KEY: ak222", "ak222"), ("Autho
     m = server._mask_msg(raw)
     check(f"(T3) NEW-3: {raw!r} -> {sec!r} masked", sec not in m and "[MASKED]" in m, m)
 # (T4) NEW-4: a string dph_total or a non-dict entry does not crash the read tools
-server._vastai_json = lambda *a, timeout=20, **_kw: [{"id": 1, "label": "job", "dph_total": "0.3"}, "junk", None, {"id": 2, "dph_total": 0.25}]
+server._vastai_json = lambda *a, timeout=20, **_kw: V1([{"id": 1, "label": "job", "dph_total": "0.3"}, "junk", None, {"id": 2, "dph_total": 0.25}])
 try:
     rows = li_fn(); ok = (len(rows) == 4 and rows[0]["price_per_hour"] is None and rows[0].get("unparsed")
                           and rows[1].get("unparsed") and rows[2].get("unparsed") and rows[3]["price_per_hour"] == 0.25
@@ -802,6 +807,63 @@ except Exception as e:
     d, ok = repr(e), False
 check("(T4) NEW-4: instance_details with a string dph_total -> no crash, null, unparsed", ok, d)
 with_consumer("master")
+
+# ---- v1.12: show instances-v1, paginated, strict envelope, last stderr line ----
+import subprocess as _sp12, json as _j12
+server._vastai_json = _orig_vastai_json
+server.time.sleep = lambda *_: None
+def _pages(pages, rc=0, err=""):
+    calls = []
+    def fr(args, timeout=20):
+        calls.append(list(args))
+        if args[:2] != ["show", "instances-v1"]: raise AssertionError(args)
+        tok = args[args.index("--next-token") + 1] if "--next-token" in args else None
+        body = pages[tok]
+        return _sp12.CompletedProcess(args, rc, body if isinstance(body, str) else _j12.dumps(body), err)
+    server._run = fr
+    return calls
+# (U1) pagination: three pages joined in order, the token passed with --next-token
+calls = _pages({None: V1([{"id": 1}], "t2"), "t2": V1([{"id": 2}], "t3"), "t3": V1([{"id": 3, "label": "mcp-master-a", "dph_total": 0.3, "actual_status": "running", "status_msg": "ok"}])})
+L = server._instances_list()
+check("(U1) v1.12: pages followed until next_token is null", [i["id"] for i in L] == [1, 2, 3] and len(calls) == 3, (L, calls))
+check("(U1) v1.12: --next-token passes the token, --raw on every page", calls[1][2:4] == ["--next-token", "t2"] and all(c[-1] == "--raw" for c in calls), calls)
+check("(U1) v1.12: instance fields pass through unchanged (label, dph_total, actual_status, status_msg)",
+      L[2] == {"id": 3, "label": "mcp-master-a", "dph_total": 0.3, "actual_status": "running", "status_msg": "ok"}, L)
+calls = _pages({None: V1([], "loop"), "loop": V1([], "loop")})
+try: server._instances_list(); ok = False
+except RuntimeError as e: ok = "repeated" in str(e)
+check("(U1) v1.12: a repeated next_token is an error", ok)
+_cap = server.INSTANCES_PAGE_CAP; server.INSTANCES_PAGE_CAP = 3
+calls = _pages({None: V1([{"id": 1}], "a"), "a": V1([], "b"), "b": V1([], "c"), "c": V1([])})
+try: server._instances_list(); ok = False
+except RuntimeError as e: ok = "more than 3 pages" in str(e)
+server.INSTANCES_PAGE_CAP = _cap
+check("(U1) v1.12: the page cap is an error, never a short list", ok and len(calls) == 3, calls)
+# (U2) strict envelope
+for nm, body in (("success=false", V1([], success=False)), ("success missing", {"instances": []}), ("bare list", []),
+                 ("instances not a list", {"success": True, "instances": {"a": 1}}), ("instances missing", {"success": True}),
+                 ("next_token not a string", V1([], tok=5)), ("success='true' string", V1([], success="true"))):
+    _pages({None: body})
+    try: server._instances_list(); ok = False
+    except RuntimeError: ok = True
+    check(f"(U2) v1.12: {nm} -> error, never an empty account", ok)
+_pages({None: "not json at all"})
+try: server._instances_list(); ok = False
+except Exception: ok = True
+check("(U2) v1.12: unparseable stdout -> error", ok)
+# (U3) DEPRECATED notice / any stderr on exit 0 is noise
+_pages({None: V1([{"id": 5}])}, rc=0, err="DEPRECATED: `vastai show instances` will be removed in a future release.\nwarning 2")
+check("(U3) v1.12: stderr on exit 0 is ignored when stdout parses", [i["id"] for i in server._instances_list()] == [5])
+# (U4) failure message carries the LAST line of the traceback, masked
+tb = ("DEPRECATED: `vastai show instances` will be removed\nTraceback (most recent call last):\n  File \"x.py\", line 1\n"
+      "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='console.vast.ai'): Max retries https://console.vast.ai/api?api_key=SEKRIT1")
+_pages({None: ""}, rc=1, err=tb)
+try: server._instances_list(); msg = ""
+except RuntimeError as e: msg = str(e)
+check("(U4) v1.12: error keeps the last traceback line", "ConnectionError: HTTPSConnectionPool" in msg and "last:" in msg, msg)
+check("(U4) v1.12: error message is masked", "SEKRIT1" not in msg and "[MASKED]" in msg, msg)
+check("(U4) v1.12: error message has no newline", "\n" not in msg, msg)
+server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
 
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)
