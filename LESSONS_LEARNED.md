@@ -59,7 +59,18 @@
   `vastai search offers -n 'rentable=true id=1' --new --raw`: rc 0, 0 bytes stdout, the 400 on stderr.
 - **Failure 2:** offer ids found with the CLI were "not in the rentable lookup". `search offers` bundles one ask per machine and
   GPU count and picks a different one per call: the same query twice shared 34 of 65 ids; a 2099-row scan held 26 of 65.
-  `-n ask_contract_id=<id>` finds the exact ask (60 of 60 live).
+  `-n ask_contract_id=<id>` finds the exact ask (31 of 31 fresh 3090 ids in a dated
+  re-check, against 13 of 31 for the scan; ids churn per call, so this is a sample, not a rate).
 - **Generalises to:** exit 0 is not success and stdout is not the whole answer; read stderr on every non-JSON result. A
   listing of a market is a sample, not a catalogue: look an item up by its own key before concluding it is gone.
+
+## 2026-11-12 — A "refused" verdict built on the last HTTP status of a client that retries
+- **Failure (review r1 of v1.13):** v1.13 called a create `refused_by_vast` when the API's final status was 4xx and ONE
+  immediate re-list was empty. vastai 1.0.13 retries the create PUT itself on 429/502/503/504 and timeouts
+  (`api/client.py:24`, `:102-137`), so attempt 1 can rent and attempt 2 get a 404 "no longer available"; the caller was then
+  told to search again: a double rent. The same version wrote "Hearth's three ids now show rentable false" into the review
+  record; at review time one of them (48386187) was rentable.
+- **Generalises to:** the status a retrying client reports is the LAST attempt's, never proof about the first. Before
+  calling a paid action "not done", read the state back over a settle window and still say it is not proof. Offer
+  states change by the minute: write a dated observation with the ids, never "now show".
 

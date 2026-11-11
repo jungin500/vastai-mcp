@@ -8,7 +8,7 @@ A local [MCP](https://modelcontextprotocol.io) server that lets an agent (Claude
 
 | Tool | Purpose |
 |---|---|
-| `search_offers` | find GPU offers (storage-accurate pricing) |
+| `search_offers` | find GPU offers (storage-accurate pricing; `min_inet_down` filter in Mbit/s; returns `inet_down`/`inet_up` and `inet_down_cost`/`inet_up_cost`) |
 | `budget_status` | credit · burn-rate · runway |
 | `create_instance` | rent (guarded: spend caps; only `ALLOWED_IMAGES`; self-stop timer measured ineffective, destroy by hand) |
 | `wait_for_running` · `creation_status` | watch provisioning (live `status_msg`) |

@@ -72,7 +72,7 @@ calls = []
 def fake_json(*args, timeout=20, **_kw):
     calls.append(args)
     if args[:2] == ("show", "instances-v1"): return V1([])
-    if args[:2] == ("search", "offers"): return [{"id": 123, "dph_base": 0.44, "storage_cost": 1.0, "gpu_name": "RTX 3090"}]
+    if args[:2] == ("search", "offers"): return [{"id": 123, "rentable": True, "rented": False, "dph_base": 0.44, "storage_cost": 1.0, "gpu_name": "RTX 3090"}]
     if args[:2] == ("show", "user"): return {"credit": 100}
     raise AssertionError(args)
 server._vastai_json = fake_json
@@ -111,7 +111,7 @@ def world(instances=(), credit=100, offer_dph=0.20, fail=()):
         if args[:2] == ("show", "user"):
             if "user" in fail: raise RuntimeError("api down")
             return {"credit": credit}
-        if args[:2] == ("search", "offers"): return [{"id": 7, "dph_base": offer_dph, "storage_cost": 0, "gpu_name": "X"}]
+        if args[:2] == ("search", "offers"): return [{"id": 7, "rentable": True, "rented": False, "dph_base": offer_dph, "storage_cost": 0, "gpu_name": "X"}]
         if args[0] == "create": raise AssertionError("create must not be reached")
         raise AssertionError(args)
     server._vastai_json = fj
@@ -211,7 +211,7 @@ def race(use_lock):
             time.sleep(0.3); created.append(len(created) + 1000); return {"success": True, "new_contract": created[-1]}
         raise AssertionError(args)
     server._vastai_json = fj; server._OFFER_CACHE.clear()
-    server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}
+    server._cache_offer({"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"})
     res = []
     ths = [threading.Thread(target=lambda: res.append(create(offer_id=7, disk_gb=10))) for _ in range(4)]
     [t.start() for t in ths]; [t.join() for t in ths]
@@ -228,7 +228,7 @@ if True:
 server.LOCK_TIMEOUT_S = 0.3
 server.LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
 fd = os.open(str(server.LOCK_PATH), os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX)
-world(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}
+world(); server._cache_offer({"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"})
 o = r(); check("(2) lock not takeable -> refused", o.get("refused") and "lock" in o["reason"], o)
 os.close(fd); server.LOCK_TIMEOUT_S = 10.0
 # (4) disk_gb
@@ -240,7 +240,7 @@ check("(5) price_per_hour parameter removed", "price_per_hour" not in inspect.si
 world(); server._vastai_json = lambda *a, timeout=20, **_kw: (V1([]) if a[:2] == ("show", "instances-v1") else []) if a[:2] in (("show", "instances-v1"), ("search", "offers")) else {"credit": 100}
 o = create(offer_id=555, disk_gb=10); check("(5) price unknown -> refused", o.get("refused") and "price" in o["reason"], o)
 for badoffer in ({"id": 7, "dph_base": float("nan")}, {"id": 7, "dph_base": 0, "dph_total": 0}, {"id": 7, "dph_base": "x"}, {"id": 7, "dph_base": float("inf")}):
-    world(); server._OFFER_CACHE[7] = badoffer
+    world(); server._cache_offer(badoffer)
     o = r(); check(f"(5) bad computed price {badoffer} refused", o.get("refused") and "price" in o["reason"].lower(), o)
 # (6) search_offers query injection
 sf = server.search_offers.fn if hasattr(server.search_offers, "fn") else server.search_offers
@@ -260,7 +260,7 @@ def fj7(*args, timeout=20, **_kw):
     if args[0] == "create": cargs.append(args); return {"success": True, "new_contract": 4242, "instance_api_key": "SECRET"}
     raise AssertionError(args)
 server._vastai_json = fj7; server._OFFER_CACHE.clear()
-server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
+server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
 open(server.LEDGER, "w").close()
 o = create(offer_id=7, disk_gb=10, label="t1", max_lifetime_minutes=30)
 a = list(cargs[0]) if cargs else []
@@ -287,7 +287,7 @@ def run_factory(listed):
 server._vastai_json = _orig_vastai_json
 for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-master-t8"}], "recover")):
     fr, calls = run_factory(listed); server._run = fr
-    server._OFFER_CACHE.clear(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
+    server._OFFER_CACHE.clear(); server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
     open(server.LEDGER, "w").close()
     if label == "recover":
         # listing is empty before create, shows the instance after: switch on first create call
@@ -303,7 +303,7 @@ for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-master-t8"}], "
     check(f"(8) rc124 create makes exactly ONE create CLI call ({label})", ncreate == 1, calls)
     led = [json.loads(l) for l in open(server.LEDGER)]
     if label == "refuse":
-        check("(8) not found -> refused as unknown outcome", o.get("created") is False and "check list_instances" in o.get("hint", "") and not [x for x in led if x["event"] == "create"], o)
+        check("(8) not found -> refused as unknown outcome", o.get("created") is False and "call list_instances" in o.get("hint", "") and not [x for x in led if x["event"] == "create"], o)
     else:
         check("(8) found by label -> returned as created + ledger", o.get("created") is True and o["instance_id"] == 99 and [x["instance_id"] for x in led if x["event"] == "create"] == [99], (o, led))
 server._run = real_run; server.time.sleep = real_sleep
@@ -385,7 +385,7 @@ check("(20) a non-listed env default image refuses too", o.get("refused") and "a
 server.DEFAULT_IMAGE = saved_def
 for img, want in ((None, server.BUILTIN_DEFAULT_IMAGE), ("", server.BUILTIN_DEFAULT_IMAGE), (server.BUILTIN_DEFAULT_IMAGE, server.BUILTIN_DEFAULT_IMAGE)):
     cargs.clear(); server._vastai_json = fj7; server._OFFER_CACHE.clear()
-    server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
+    server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
     o = create(offer_id=7, disk_gb=10, image=img)
     a = list(cargs[0]) if cargs else []
     check(f"(20) allowed image {img!r} creates with --image {want}", o.get("created") is True and a[a.index("--image") + 1] == want, (o, a))
@@ -602,7 +602,7 @@ server._run = real_run
 for c in ("master", "limenet", "hearth"):
     with_consumer(c); g = gl_fn()
     check(f"(S2) {c}: get_limits prefix mcp-{c}-, no problem", g["consumer"] == c and g["label_prefix"] == f"mcp-{c}-" and "consumer_problem" not in g, g)
-    world(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}
+    world(); server._cache_offer({"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"})
     seen_args = []
     def fjc(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")):
@@ -661,7 +661,7 @@ with_consumer("master")
 # ---- v1.11.1 (review round 1) ----
 def acct(listed, credit=100, dph=0.2):
     made = []
-    server._OFFER_CACHE.clear(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": dph, "storage_cost": 0, "gpu_name": "X"}
+    server._OFFER_CACHE.clear(); server._cache_offer({"id": 7, "dph_base": dph, "storage_cost": 0, "gpu_name": "X"})
     def fj(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")): return V1([dict(x) for x in listed])
         if args[:2] == ("show", "user"): return {"credit": credit}
@@ -981,7 +981,7 @@ def run13(create_rc, create_out, create_err, listed_after):
         if args[:2] == ["show", "user"]: return _sp13.CompletedProcess(args, 0, _j13.dumps({"credit": 100}), "")
         raise AssertionError(args)
     server._run = fr
-    server._OFFER_CACHE.clear(); server._OFFER_CACHE[7] = {"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"}
+    server._OFFER_CACHE.clear(); server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
     open(server.LEDGER, "w").close()
     o = create(offer_id=7, disk_gb=10, label="v13", max_lifetime_minutes=30)
     led = [_j13.loads(l) for l in open(server.LEDGER)]
@@ -989,10 +989,14 @@ def run13(create_rc, create_out, create_err, listed_after):
 # V2: 4xx + empty re-list -> refused_by_vast (not "unknown"), one create call, full argv in the ledger
 o, led, st = run13(0, "", API404, [])
 cf = [x for x in led if x["event"] == "create_failed"]
-check("(V2) 4xx on stderr + nothing by label -> refused_by_vast, created False, says no retry",
-      o.get("created") is False and o.get("refused_by_vast") is True and o.get("status_code") == 404
-      and "no retry was made" in o.get("reason", "") and "found NO instance" in o.get("reason", "")
-      and "unknown" not in o.get("reason", ""), o)
+check("(V2) 404 on stderr + 4 settled empty re-lists -> refused_by_vast (most likely, not certain), says no retry",
+      o.get("created") is False and o.get("refused_by_vast") is True and o.get("outcome_certain") is False
+      and o.get("status_code") == 404 and "no retry was made" in o.get("reason", "")
+      and "4 re-list(s)" in o["reason"] and "NOT proof that nothing was rented" in o["reason"]
+      and o["hint"].startswith("call list_instances before ANY retry") and "gone" in o["hint"], o)
+check("(V2) money F1: four instance re-lists after the failed create (settle window)",
+      sum(1 for c in st["calls"][[c[:2] for c in st["calls"]].index(["create", "instance"]):]
+          if c[:2] == ["show", "instances-v1"]) == server.SETTLE_RELISTS == 4, st["calls"])
 check("(V2) exactly one create CLI call", st["created"] == 1, st["calls"])
 check("(V2) ledger create_failed: full argv (uncapped, >80 chars, ends --raw), rc, stderr, api status; no SEK13",
       len(cf) == 1 and cf[0]["argv"].startswith("vastai create instance 7 ") and cf[0]["argv"].endswith("--raw")
@@ -1002,7 +1006,7 @@ check("(V2) ledger create_failed: full argv (uncapped, >80 chars, ends --raw), r
 # V3: exit 0, empty stdout, empty stderr (the Hearth 2026-11-11 shape) -> unknown, explicit text
 o, led, st = run13(0, "", "", [])
 check("(V3) exit 0 + no output -> outcome unknown, nothing found by label, no retry, ledger has argv + rc",
-      o.get("created") is False and "create outcome unknown" in o.get("error", "") and "found NO instance" in o["error"]
+      o.get("created") is False and "create outcome unknown" in o.get("error", "") and "NOT proof" in o["error"]
       and "no retry was made" in o["error"] and st["created"] == 1
       and [x["rc"] for x in led if x["event"] == "create_failed"] == [0], (o, led))
 # V4: 5xx stays unknown (a server error can follow a server-side success)
@@ -1019,26 +1023,70 @@ mf = server._mask_full(lng)
 check("(V6) _mask_full: no truncation, secrets masked", mf.startswith("a" * 2000) and "SEK6" not in mf
       and "u:p@" not in mf and "k=v" not in mf and "truncated" not in mf, mf[-60:])
 # V7: _lookup_offer asks for the id first (ask_contract_id), falls back to the scan, refuses non-rentable
-def lk(first, scan):
+def lk(first, scan, oid=55729403):
     seen = []
     def fj(*args, timeout=20, **_k):
         seen.append(args)
-        return first if any(str(a).startswith("ask_contract_id=") for a in args) else scan
+        res = first if any(str(a).startswith("ask_contract_id=") for a in args) else scan
+        if isinstance(res, Exception): raise res
+        return res
     server._vastai_json = fj; server._OFFER_CACHE.clear()
-    return server._lookup_offer(55729403, 60), seen
-r, seen = lk([{"id": 55729403, "rentable": True, "rented": False, "dph_base": 0.2}], [])
+    o, why = server._lookup_offer(oid, 60)
+    return o, why, seen
+OK = {"rentable": True, "rented": False}
+r, why, seen = lk([{"id": 55729403, **OK, "dph_base": 0.2}], [])
 check("(V7) lookup by ask_contract_id: one call, -n, --storage 60, found",
-      r and r["id"] == 55729403 and len(seen) == 1 and seen[0][:4] == ("search", "offers", "-n", "ask_contract_id=55729403")
+      r and r["id"] == 55729403 and why is None and len(seen) == 1
+      and seen[0][:4] == ("search", "offers", "-n", "ask_contract_id=55729403")
       and "--storage" in seen[0] and seen[0][seen[0].index("--storage") + 1] == "60", seen)
-r, seen = lk([], [{"id": 1}, {"id": 55729403, "dph_base": 0.2}])
+r, why, seen = lk([], [{"id": 1}, {"id": 55729403, **OK, "dph_base": 0.2}])
 check("(V7) id query empty -> full scan fallback finds it", r and r["id"] == 55729403 and len(seen) == 2
       and "rentable=true" in seen[1], seen)
-r, seen = lk([{"id": 55729403, "rentable": False, "rented": False}], [{"id": 55729403}])
-check("(V7) rentable False -> None, no scan", r is None and len(seen) == 1 and 55729403 not in server._OFFER_CACHE, seen)
-r, seen = lk([{"id": 55729403, "rented": True}], [])
-check("(V7) rented True -> None", r is None, seen)
-r, seen = lk([{"id": 1, "rentable": True}], [])
-check("(V7) a different id from the id query is never used", r is None, seen)
+check("(V7) evidence F4: the fallback scan sends --limit 10000 and --storage 60",
+      seen[1][seen[1].index("--limit") + 1] == "10000" and seen[1][seen[1].index("--storage") + 1] == "60", seen)
+r, why, seen = lk([{"id": 55729403, "rentable": False, "rented": False}], [{"id": 55729403}])
+check("(V7) rentable False -> None, no scan", r is None and len(seen) == 1 and 55729403 not in server._OFFER_CACHE
+      and "not rentable" in why, (seen, why))
+r, why, seen = lk([{"id": 55729403, "rentable": True, "rented": True}], [])
+check("(V7) rented True -> None", r is None and "not rentable" in why, seen)
+r, why, seen = lk([{"id": 1, **OK}], [])
+check("(V7) a different id from the id query is never used", r is None and "not found" in why, seen)
+# V9 (money F4): a row missing rentable or rented is NOT rentable (id query and scan)
+r, why, seen = lk([{"id": 55729403, "dph_base": 0.2}], [])
+check("(V9) money F4: id-query row without rentable/rented -> not rentable", r is None and "not rentable" in why, why)
+r, why, seen = lk([], [{"id": 55729403, "rentable": True, "dph_base": 0.2}])
+check("(V9) money F4: scan row without rented -> not rentable", r is None and "not rentable" in why, why)
+# V9 (money F4): a non-numeric id in a row never raises
+r, why, seen = lk([{"id": "abc", **OK}, {"id": None}, {"id": [1]}, "x", {"id": 55729403, **OK, "dph_base": 0.2}], [])
+check("(V9) money F4: non-numeric / odd row ids are skipped, the real row is found", r and r["id"] == 55729403, why)
+try:
+    server._cache_offer({"id": "zz"}); server._cache_offer({}); server._cache_offer(None); ok9 = True
+except Exception as e:
+    ok9 = repr(e)
+check("(V9) money F4: _cache_offer never raises on a bad id", ok9 is True, ok9)
+# V9 (money F4): cached offers age out after OFFER_CACHE_MAX_AGE_S
+_now9 = server._now; clk9 = {"t": 1000.0}; server._now = lambda: clk9["t"]
+server._OFFER_CACHE.clear(); server._cache_offer({"id": 7, "dph_base": 0.2})
+fresh = server._cached_offer(7) is not None
+clk9["t"] += server.OFFER_CACHE_MAX_AGE_S + 1
+stale = server._cached_offer(7)
+server._now = _now9
+check("(V9) money F4: cached offer used while fresh, dropped after 5 min", fresh and stale is None
+      and 7 not in server._OFFER_CACHE, (fresh, stale))
+# V10 (money F3): an API error in the lookup is surfaced, not "not found"
+API429 = server.CliError("Vast API error 429: slow down", rc=0, api_status=429, api_msg="slow down")
+r, why, seen = lk(API429, [])
+check("(V10) money F3: id query 429, scan empty -> reason names the 429 from the lookup",
+      r is None and "lookup failed" in why and "Vast API error 429: slow down" in why, why)
+r, why, seen = lk(RuntimeError("timed out"), RuntimeError("deadline passed"))
+check("(V10) money F3: both queries fail -> both reasons, never 'not found'",
+      r is None and "timed out" in why and "deadline passed" in why and "not found" not in why, why)
+# V10 (money F3): create_instance returns the lookup reason
+server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(API429) if a[:2] == ("search", "offers") else V1([])
+server._OFFER_CACHE.clear()
+o = create(offer_id=31337, disk_gb=10, label="v10")
+check("(V10) money F3: create_instance refusal carries 'lookup failed ... 429', nothing created",
+      o.get("refused") and "lookup failed" in o["reason"] and "429" in o["reason"], o)
 # V8: search_offers inet fields + min_inet_down filter
 sq = []
 def fj8(*args, timeout=20, **_k):
@@ -1056,6 +1104,151 @@ check("(V8) no min_inet_down -> no inet_down filter", "inet_down" not in sq[-1][
 for bad in (-1, float("nan"), float("inf"), "500", True):
     o = sf(min_inet_down=bad)
     check(f"(V8) min_inet_down={bad!r} refused", o.get("refused") is True, o)
+# V11 (money F5): huge ints / out-of-range refused (no OverflowError); query values never use an exponent
+for bad in (2 ** 1100, -(2 ** 1100), 100001, 10 ** 30):
+    try:
+        o = sf(min_inet_down=bad); ok = o.get("refused") is True
+    except Exception as e:
+        ok = repr(e)
+    check(f"(V11) money F5: min_inet_down={str(bad)[:12]}.. refused, no exception", ok is True, ok)
+check("(V11) money F5: _is_num(2**1100) is False, not OverflowError", server._is_num(2 ** 1100) is False)
+for val, want in ((99999, "inet_down>=99999"), (0.00001, "inet_down>=0.00001"), (1e5, "inet_down>=100000"),
+                  (512.5, "inet_down>=512.5"), (0, "inet_down>=0")):
+    o = sf(min_inet_down=val)
+    check(f"(V11) money F5: min_inet_down={val!r} -> {want!r}, no exponent", want in sq[-1][2].split()
+          and "e+" not in sq[-1][2] and "e-" not in sq[-1][2], sq[-1][2])
+
+server._vastai_json = _REAL_VASTAI_JSON
+# V12 (money F1/F2, evidence F3): status-specific hints; refused only for 400/403/404/410/422 after a settled re-list
+def api(st, msg="m"):
+    return '{"error": true, "status_code": %d, "msg": "%s"}' % (st, msg)
+cases = [(401, False, "API key"), (403, True, "forbidden"), (429, False, "rate-limited"), (404, True, "gone"),
+         (410, True, "gone"), (400, True, "rejected the request"), (422, True, "rejected the request"),
+         (409, False, "ledger"), (408, False, "ledger"), (500, False, "server error"), (503, False, "server error")]
+for st12, refused, word in cases:
+    o, led, st = run13(0, "", api(st12), [])
+    check(f"(V12) {st12}: refused_by_vast={refused}, hint names '{word}', starts with list_instances, one create",
+          o.get("created") is False and bool(o.get("refused_by_vast")) is refused and o.get("status_code") == st12
+          and word in o.get("hint", "") and o["hint"].startswith("call list_instances before ANY retry")
+          and st["created"] == 1 and (refused or "create outcome unknown" in o.get("error", "")), o)
+    txt = _j13.dumps(o).lower()
+    check(f"(V12) {st12}: the result never says nothing was rented/created", "nothing was rented" not in txt.replace("not proof that nothing was rented", "")
+          and "nothing was created" not in txt, o)
+# timeout (rc 124, no api status): unknown, generic hint
+o, led, st = run13(124, "", "`vastai create` timed out after 20s", [])
+check("(V12) timeout -> outcome unknown, no refused_by_vast, list_instances hint, one create",
+      "create outcome unknown" in o.get("error", "") and not o.get("refused_by_vast") and st["created"] == 1
+      and o["hint"].startswith("call list_instances"), o)
+# money F1: the instance shows up only on the 3rd re-list -> recovered as created, not refused
+def run_late(appear_at):
+    st = {"created": 0, "lists_after": 0}
+    def fr(args, timeout=20):
+        if args[:2] == ["create", "instance"]:
+            st["created"] += 1; return _sp13.CompletedProcess(args, 0, "", API404)
+        if args[:2] == ["show", "instances-v1"]:
+            if st["created"]:
+                st["lists_after"] += 1
+            show = st["created"] and st["lists_after"] >= appear_at
+            return _sp13.CompletedProcess(args, 0, _j13.dumps(V1([{"id": 88, "label": "mcp-master-v13"}] if show else [])), "")
+        if args[:2] == ["show", "user"]: return _sp13.CompletedProcess(args, 0, _j13.dumps({"credit": 100}), "")
+        raise AssertionError(args)
+    server._run = fr; server._OFFER_CACHE.clear()
+    server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
+    return create(offer_id=7, disk_gb=10, label="v13", max_lifetime_minutes=30), st
+o, st = run_late(3)
+check("(V12) money F1: 404, instance listed only on the 3rd re-list -> created True (settle window)",
+      o.get("created") is True and o.get("instance_id") == 88 and st["created"] == 1 and st["lists_after"] == 3, (o, st))
+# money F1: a re-list that fails during the settle window -> not refused (unknown)
+def run_flaky():
+    st = {"created": 0, "n": 0}
+    def fr(args, timeout=20):
+        if args[:2] == ["create", "instance"]:
+            st["created"] += 1; return _sp13.CompletedProcess(args, 0, "", API404)
+        if args[:2] == ["show", "instances-v1"]:
+            if st["created"]:
+                st["n"] += 1
+                if st["n"] in (2, 3): return _sp13.CompletedProcess(args, 1, "", "api down")
+            return _sp13.CompletedProcess(args, 0, _j13.dumps(V1([])), "")
+        if args[:2] == ["show", "user"]: return _sp13.CompletedProcess(args, 0, _j13.dumps({"credit": 100}), "")
+        raise AssertionError(args)
+    server._run = fr; server._OFFER_CACHE.clear()
+    server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
+    return create(offer_id=7, disk_gb=10, label="v13", max_lifetime_minutes=30), st
+o, st = run_flaky()
+check("(V12) money F1: 404 but one settle re-list failed -> unknown, not refused_by_vast",
+      not o.get("refused_by_vast") and "create outcome unknown" in o.get("error", "") and "some re-lists failed" in o["error"], o)
+
+# V13 (money F7): the whole create call has one budget; a create is not attempted without CREATE_RESERVE_S left
+check("(V13) money F7: budget constants sum under the MCP limit",
+      server.LOOKUP_BUDGET_S + server.CREATE_RESERVE_S <= server.CREATE_DEADLINE_S <= 58
+      and server.CREATE_RESERVE_S >= server.CREATE_TIMEOUT_S + (server.SETTLE_RELISTS - 1) * server.SETTLE_GAP_S,
+      (server.LOOKUP_BUDGET_S, server.CREATE_RESERVE_S, server.CREATE_DEADLINE_S))
+_now13 = server._now; clk13 = {"t": 0.0}; server._now = lambda: clk13["t"]
+st13 = {"created": 0}
+def fj13(*args, timeout=20, deadline=None, **_k):
+    if args[:2] == ("search", "offers"):
+        clk13["t"] += 18.0  # a slow lookup eats the pre-create budget
+        return [{"id": 7, "rentable": True, "rented": False, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}]
+    if args[:2] == ("show", "instances-v1"): return V1([])
+    if args[:2] == ("show", "user"): return {"credit": 100}
+    if args[:2] == ("create", "instance"): st13["created"] += 1; return {"success": True, "new_contract": 5}
+    raise AssertionError(args)
+server._vastai_json = fj13; server._OFFER_CACHE.clear()
+o = create(offer_id=7, disk_gb=10, label="v13b")
+server._now = _now13
+check("(V13) money F7: lookup used the pre-create budget -> refused, create NOT attempted",
+      o.get("refused") and "not enough time left" in o["reason"] and "NOT attempted" in o["reason"] and st13["created"] == 0, o)
+# deadlines reach the CLI calls: the lookup and the guard list run with a deadline, the create with timeout 20
+seen13 = []
+def fj13b(*args, timeout=20, deadline=None, retries=2, **_k):
+    seen13.append((args[:2], timeout, deadline, retries))
+    if args[:2] == ("search", "offers"):
+        return [{"id": 7, "rentable": True, "rented": False, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"}]
+    if args[:2] == ("show", "instances-v1"): return V1([])
+    if args[:2] == ("show", "user"): return {"credit": 100}
+    if args[:2] == ("create", "instance"): return {"success": True, "new_contract": 5}
+    raise AssertionError(args)
+server._vastai_json = fj13b; server._OFFER_CACHE.clear()
+o = create(offer_id=7, disk_gb=10, label="v13c")
+cr = [x for x in seen13 if x[0] == ("create", "instance")]
+check("(V13) money F7: lookup/list/user carry a deadline; create timeout 20, retries 1",
+      o.get("created") is True and all(x[2] is not None for x in seen13 if x[0] != ("create", "instance"))
+      and cr == [(("create", "instance"), 20, None, 1)], seen13)
+
+# V14 (money F6 / evidence F5): _mask_full has no 512-char tail; ledger file is 0600
+lng = "--onstart-cmd export token=" + "S" * 900 + "TAIL; Authorization: Bearer " + "B" * 700 + "END https://u:" + "p" * 600 + "@h/x?" + "q" * 700
+mf = server._mask_full(lng)
+check("(V14) money F6: secret values > 512 chars masked whole (no tail)", "STAIL" not in mf and "SSS" not in mf
+      and "BEND" not in mf and "BBB" not in mf and "ppp" not in mf and "qqq" not in mf, mf[:200])
+os.chmod(server.LEDGER, 0o644)
+server._ledger("probe", x=1)
+check("(V14) money F6: ledger chmod 0600 after a write (also when it existed 0644)",
+      stat.S_IMODE(os.stat(server.LEDGER).st_mode) == 0o600, oct(os.stat(server.LEDGER).st_mode))
+_led_old = server.LEDGER; server.LEDGER = type(server.LEDGER)(os.path.join(tempfile.mkdtemp(), "newledger", "l.jsonl"))
+server._ledger("probe", x=1)
+check("(V14) money F6: a new ledger is created 0600", stat.S_IMODE(os.stat(server.LEDGER).st_mode) == 0o600)
+server.LEDGER = _led_old
+# V15 (evidence F5 a-c): ledger with a plain RuntimeError (no attrs); _api_error msg null; status 0 -> unknown
+check("(V15) evidence F5b: _api_error with msg null -> (400, '')",
+      server._api_error('{"error": true, "status_code": 400, "msg": null}') == (400, ""))
+server._vastai_json = _REAL_VASTAI_JSON
+o, led, st = run13(0, "", api(0), [])
+check("(V15) evidence F5c: status_code 0 (CLI ValueError class) -> unknown, not refused",
+      not o.get("refused_by_vast") and "create outcome unknown" in o.get("error", ""), o)
+_vj = server._vastai_json
+def fj15(*args, **k):
+    if args[:2] == ("create", "instance"): raise RuntimeError("deadline passed [`vastai create` not run]")
+    if args[:2] == ("show", "instances-v1"): return V1([])
+    if args[:2] == ("show", "user"): return {"credit": 100}
+    raise AssertionError(args)
+server._vastai_json = fj15; server._OFFER_CACHE.clear(); open(server.LEDGER, "w").close()
+server._cache_offer({"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"})
+o = create(offer_id=7, disk_gb=10, label="v15")
+led = [_j13.loads(l) for l in open(server.LEDGER)]
+check("(V15) evidence F5a: plain RuntimeError on create -> ledger create_failed with rc/api null, unknown",
+      [x["event"] for x in led] == ["create_failed"] and led[0]["rc"] is None and led[0]["api_status"] is None
+      and "create outcome unknown" in o.get("error", ""), (o, led))
+server._vastai_json = _vj
 server._sleep = _sl13
 server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
 

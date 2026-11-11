@@ -73,7 +73,13 @@ def _is_int(v):
 
 
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    # v1.13.1 (money F5): math.isfinite raises OverflowError on an int >= 2**1024 (JSON can carry it).
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def _valid_lifetime(v):
@@ -135,6 +141,45 @@ mcp = FastMCP("vastai")
 # offer_id -> full offer dict, populated by search_offers so create_instance can
 # verify price (Vast's `search offers id=X` does NOT work, so we cache instead).
 _OFFER_CACHE: dict = {}
+# v1.13.1 (money F4): when each cached offer was stored (_now()); create_instance uses a cached price only
+# while it is younger than OFFER_CACHE_MAX_AGE_S, else it looks the offer up again.
+_OFFER_CACHE_AT: dict = {}
+OFFER_CACHE_MAX_AGE_S = 300.0
+# v1.13.1 (money F7): the WHOLE create_instance call (lookup, lock, guards, create, settle re-lists) stays
+# under the MCP client's ~60 s tool limit. Before the create CLI call at least CREATE_RESERVE_S must remain
+# (create timeout + settle window); otherwise the call is refused and nothing is created.
+CREATE_DEADLINE_S = 55.0
+CREATE_TIMEOUT_S = 20
+LOOKUP_BUDGET_S = 10.0
+# v1.13.1 (money F1): after a failed create, re-list this many times, SETTLE_GAP_S apart, before concluding
+# that no instance with our label exists. The vastai CLI itself retries the create PUT on 429/502/503/504 and
+# timeouts (vastai 1.0.13 api/client.py:24, :102-137), so a final 4xx never proves an earlier attempt failed.
+SETTLE_RELISTS = 4
+SETTLE_GAP_S = 4.0
+CREATE_RESERVE_S = CREATE_TIMEOUT_S + (SETTLE_RELISTS - 1) * SETTLE_GAP_S + 6.0  # 38 s; pre-create gets 17 s
+# Only these final statuses can be a refusal (offer gone / request rejected / forbidden); 401, 408, 409, 425,
+# 429 and 5xx stay "outcome unknown".
+REFUSAL_STATUSES = frozenset({400, 403, 404, 410, 422})
+
+
+def _cache_offer(o):
+    """v1.13.1: store an offer row (id int-castable) with its time; never raises."""
+    try:
+        k = int(o["id"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return
+    _OFFER_CACHE[k] = o
+    _OFFER_CACHE_AT[k] = _now()
+
+
+def _cached_offer(offer_id):
+    """v1.13.1: the cached offer if younger than OFFER_CACHE_MAX_AGE_S, else None (and dropped)."""
+    k = int(offer_id)
+    o, at = _OFFER_CACHE.get(k), _OFFER_CACHE_AT.get(k)
+    if o is None or at is None or _now() - at > OFFER_CACHE_MAX_AGE_S:
+        _OFFER_CACHE.pop(k, None); _OFFER_CACHE_AT.pop(k, None)
+        return None
+    return o
 
 
 # ---- helpers ----
@@ -328,7 +373,10 @@ def _instances_list(deadline=None, timeout=None):
 def _ledger(event, **kw):
     try:
         LEDGER.parent.mkdir(parents=True, exist_ok=True)
-        with open(LEDGER, "a") as f:
+        # v1.13.1 (money F6): the ledger holds full argv; owner-only (0600), also when it already existed.
+        fd = os.open(LEDGER, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a") as f:
             f.write(json.dumps({"ts": int(time.time()), "event": event, **kw}) + "\n")
     except Exception:
         pass
@@ -480,13 +528,24 @@ def _mask_msg(msg):
     return t + (" [truncated]" if cut else "")
 
 
+# v1.13.1 (money F6 / evidence F5): unbounded copies for _mask_full, so a value longer than 512 chars (e.g. in
+# an --onstart-cmd body) is masked whole, not up to char 512 with its tail left in the ledger. Each pattern is
+# still linear (a literal start, no nested quantifiers).
+_URL_USERINFO_FULL_RE = re.compile(r"://[^\s/@?#]+@")
+_URL_QUERY_FULL_RE = re.compile(r"(://[^\s?#]*)\?[^\s#]*")
+_SECRET_KV_FULL_RE = re.compile(r"(?i)(token|api[-_]?key|key|secret|passw(?:or)?d|authorization|bearer)"
+                                r"([\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)(?:bearer[ \t]{1,8})?[^\s\"'&,;}]*")
+_BEARER_FULL_RE = re.compile(r"(?i)(bearer[ \t]{1,8})[^\s\"'&,;}]+")
+
+
 def _mask_full(t):
-    """v1.13: the _mask_msg patterns with NO length cap (ledger copy of a full argv)."""
+    """v1.13: the _mask_msg patterns with NO length cap (ledger copy of a full argv). v1.13.1: the value
+    parts have no upper bound either."""
     t = str(t)
-    t = _URL_USERINFO_RE.sub("://[MASKED]@", t)
-    t = _URL_QUERY_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
-    t = _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
-    return _BEARER_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    t = _URL_USERINFO_FULL_RE.sub("://[MASKED]@", t)
+    t = _URL_QUERY_FULL_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
+    t = _SECRET_KV_FULL_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
+    return _BEARER_FULL_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
 
 
 def _price(v):
@@ -677,34 +736,90 @@ def _build_onstart(max_lifetime_minutes=None):
     return "; ".join(parts) if parts else None
 
 
-def _lookup_offer(offer_id, disk_gb):
-    """Read-only lookup of one offer by id, priced for disk_gb. Returns the offer dict or None; never raises.
+def _lookup_offer(offer_id, disk_gb, deadline=None):
+    """Read-only lookup of one offer by id, priced for disk_gb. Returns (offer, why): the offer dict, or None
+    with a reason. Never raises.
 
     v1.13 (measured 2026-11-12, vastai 1.0.13): `search offers` returns one BUNDLED row per machine and GPU
     count, and which of a machine's several asks represents it changes between identical calls (the same
     RTX 3090 query run twice ~1 min apart shared 34 of 65 ids; the v1.12 `-n rentable=true --limit 10000`
     scan, 2099 rows, held only 26 of those 65 ids). So a full scan misses rentable ids. `id=X` returns []
     (measured 2026-10-30), but `-n ask_contract_id=X` returns exactly that ask (the CLI warns "Unrecognized
-    field" on stderr and still sends it). Use it first; the full scan stays as a fallback. A row whose
-    `rentable` is False or `rented` is True is not rentable: None."""
-    queries = (("-n", f"ask_contract_id={int(offer_id)}", "--limit", "5"),
+    field" on stderr and still sends it). Use it first; the full scan stays as a fallback.
+    v1.13.1: a row is rentable only if it says `rentable: true` AND `rented: false` (a missing flag is not
+    rentable, money F4); an API error is returned as the reason (money F3); a non-numeric row id is skipped;
+    both queries share one deadline (money F7)."""
+    if deadline is None:
+        deadline = _now() + LOOKUP_BUDGET_S
+    want = int(offer_id)
+    queries = (("-n", f"ask_contract_id={want}", "--limit", "5"),
                ("-n", "rentable=true", "--limit", "10000"))
+    errors = []
     for q in queries:
         try:
-            rows = _vastai_json("search", "offers", *q[:2], "--storage", str(disk_gb), *q[2:], timeout=15)
-        except Exception:
+            rows = _vastai_json("search", "offers", *q[:2], "--storage", str(disk_gb), *q[2:],
+                                timeout=10, retries=1, deadline=deadline)
+        except Exception as e:
+            st = getattr(e, "api_status", None)
+            errors.append(f"{q[1].split('=')[0]} query failed: "
+                          + (f"Vast API error {st}: {getattr(e, 'api_msg', '')}" if st is not None
+                             else _mask_msg(str(e)[:200])))
             continue
         for o in rows if isinstance(rows, list) else []:
-            if not isinstance(o, dict) or o.get("id") is None or int(o["id"]) != int(offer_id):
+            if not isinstance(o, dict):
                 continue
-            if o.get("rentable") is False or o.get("rented") is True:
-                return None
-            _OFFER_CACHE[int(offer_id)] = o
-            return o
-    return None
+            try:
+                if int(o.get("id")) != want:
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if o.get("rentable") is not True or o.get("rented") is not False:
+                return None, (f"offer {want} is listed but not rentable "
+                              f"(rentable={o.get('rentable')!r}, rented={o.get('rented')!r})")
+            _cache_offer(o)
+            return o, None
+    if errors:
+        return None, "lookup failed: " + "; ".join(errors)
+    return None, f"offer {want} not found among rentable offers (looked up by id and by scan; it may be rented or gone)"
+
+
+def _budget_refusal():
+    return (f"not enough time left in this call to create and confirm within the MCP tool limit "
+            f"(the create plus its settle re-lists need {CREATE_RESERVE_S:g} s of a {CREATE_DEADLINE_S:g} s budget); "
+            "the create was NOT attempted")
+
+
+def _create_fail_hint(status):
+    """v1.13.1 (money F2 / evidence F3): a hint for a failed create by the API's final status. Every hint starts
+    with the list_instances check: a failed create is never proof that nothing was rented."""
+    first = "call list_instances before ANY retry or other create; "
+    if status == 401:
+        return first + "Vast rejected the API key (401): fix the vastai CLI key; do not try other offers"
+    if status == 403:
+        return first + "Vast answered 403 forbidden (account, permission or verification): ask the lead; do not try other offers"
+    if status == 429:
+        return first + ("Vast rate-limited the create (429) after the CLI's own retries, so earlier attempts were "
+                        "sent; wait before anything else; do not try other offers")
+    if status in (404, 410):
+        return first + "the offer is likely gone; only when no new instance is listed, call search_offers again"
+    if status in (400, 422):
+        return first + (f"Vast rejected the request ({status}): the offer may be unavailable or an argument wrong; "
+                        "read the message and the ledger argv (event create_failed)")
+    if isinstance(status, int) and status >= 500:
+        return first + f"Vast server error ({status}); an earlier attempt may have succeeded"
+    return first + "the full command is in the local ledger (event create_failed)"
 
 
 _SAFE_QUERY = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+MAX_INET_DOWN = 100000  # Mbit/s; v1.13.1 cap on min_inet_down
+
+
+def _query_num(x):
+    """v1.13.1 (money F5): a plain decimal for a CLI query value, never an exponent ("1e-05", "1.2e+08")."""
+    from decimal import Decimal
+    if isinstance(x, int) or float(x).is_integer():
+        return str(int(x))
+    return format(Decimal(repr(float(x))), "f")
 
 
 # ---- tools: read-only ----
@@ -768,9 +883,10 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
         if val is not None and not (isinstance(val, str) and _SAFE_QUERY.fullmatch(val)):
             return {"refused": True, "reason": f"{nm}={val!r} is not allowed: only letters, digits, "
                     "'_', '.', '-' (1-40 chars; use underscores for spaces)"}
-    if min_inet_down is not None and (isinstance(min_inet_down, bool) or not _is_num(min_inet_down)
-                                      or not math.isfinite(min_inet_down) or min_inet_down < 0):
-        return {"refused": True, "reason": f"min_inet_down={min_inet_down!r} is not allowed: a finite number >= 0 (Mbit/s)"}
+    if min_inet_down is not None and (not _is_num(min_inet_down) or not 0 <= min_inet_down <= MAX_INET_DOWN):
+        # v1.13.1 (money F5): _is_num never raises (huge ints), and the value is capped
+        return {"refused": True, "reason": f"min_inet_down={str(min_inet_down)[:40]} is not allowed: "
+                f"a number 0..{MAX_INET_DOWN} (Mbit/s)"}
     q = [f"num_gpus={num_gpus}", "rentable=true", f"verified={'true' if verified else 'any'}",
          f"reliability>{min_reliability}", "direct_port_count>=1"]
     if datacenter:
@@ -784,13 +900,15 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
     if region:
         q.append(f"geolocation={region}")
     if min_inet_down is not None:
-        q.append(f"inet_down>={float(min_inet_down):g}")
+        q.append(f"inet_down>={_query_num(min_inet_down)}")
     offers = _vastai_json("search", "offers", " ".join(q), "-o", "dph_total",
                           "--storage", str(disk_gb), "--limit", str(limit))
     out = []
     for o in (offers if isinstance(offers, list) else []):
+        if not isinstance(o, dict):
+            continue
         if o.get("id") is not None:
-            _OFFER_CACHE[int(o["id"])] = o  # remember price so create_instance can verify it
+            _cache_offer(o)  # remember price so create_instance can verify it (aged, never raises)
         total = round(o.get("dph_total") or 0, 4)
         base = round(o.get("dph_base") or 0, 4)
         out.append({
@@ -1017,6 +1135,9 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     Only instances labelled with THIS consumer's prefix (mcp-<consumer>-) count toward
     max_concurrent (one slot per consumer, JungIn D4 / AEMQ-00031); no VASTAI_MCP_CONSUMER = refused. A create lock serialises
     the check-and-create so parallel calls cannot overshoot the cap. Invalid limits refuse.
+    A failed create (v1.13.1) is re-listed 4 times over ~12 s; `refused_by_vast` only for a final 400/403/404/410/422
+    with every re-list empty, otherwise "create outcome unknown". Neither proves nothing was rented: call
+    list_instances before ANY retry. The whole call has a 55 s budget; the create is not attempted without 38 s left.
     After this, poll with wait_for_running().
     """
     me, why = _consumer()
@@ -1048,14 +1169,15 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
     if not _is_int(offer_id):
         return {"refused": True, "reason": f"offer_id={offer_id!r} is not an integer"}
     # --- price resolution (from the API only; the caller cannot state a price) ---
-    offer = _OFFER_CACHE.get(int(offer_id))
+    call_deadline = _now() + CREATE_DEADLINE_S  # v1.13.1 (money F7): one budget for the whole call
+    offer = _cached_offer(offer_id)  # v1.13.1 (money F4): only a cached price younger than 5 min
     if offer is None:
-        # Offer found outside this session (CLI / another agent): look it up by id.
-        offer = _lookup_offer(offer_id, disk_gb)
-    if offer is None:
-        return {"refused": True, "reason": f"offer {offer_id} not found among rentable offers "
-                "(looked up by id; it may be rented or gone), so its price cannot be determined",
-                "hint": "call search_offers again"}
+        # Offer found outside this session (CLI / another agent) or cached too long ago: look it up by id.
+        offer, why_not = _lookup_offer(offer_id, disk_gb,
+                                       deadline=min(_now() + LOOKUP_BUDGET_S, call_deadline - CREATE_RESERVE_S))
+        if offer is None:
+            return {"refused": True, "reason": f"{why_not}; so the price of offer {offer_id} cannot be "
+                    "determined; nothing was created", "hint": "call search_offers again"}
     try:
         base = float(offer.get("dph_base") or 0)
         storage_hr = float(offer.get("storage_cost") or 0) * disk_gb / 730.0
@@ -1076,8 +1198,11 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
             return {"refused": True, "reason": f"another create is in progress (create lock not taken "
                     f"within {LOCK_TIMEOUT_S:g}s); nothing was created", "hint": "retry later"}
         # --- concurrency guard: this consumer's own instances count, whatever their status ---
+        guard_deadline = call_deadline - CREATE_RESERVE_S
+        if _now() >= guard_deadline:
+            return {"refused": True, "reason": _budget_refusal(), "hint": "retry later"}
         try:
-            listed = _instances_list()
+            listed = _instances_list(deadline=guard_deadline)
             active = [i for i in listed if isinstance(i, dict) and _owner(i.get("label")) == me]
         except Exception:
             return {"refused": True, "reason": "could not verify running instances (API error)",
@@ -1095,7 +1220,7 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         # --- runway guard (v1.11.1): credit over the burn of EVERY active instance plus this one ---
         burn = dph + sum(_burn_of(i, lim["max_dph"]) for i in everyone)  # bad/missing price counts at max_dph
         try:
-            credit = float(_vastai_json("show", "user").get("credit") or 0)
+            credit = float(_vastai_json("show", "user", timeout=8, deadline=guard_deadline).get("credit") or 0)
         except Exception:
             return {"refused": True, "reason": "could not verify balance (API error)",
                     "hint": "retry later; the check cannot be skipped"}
@@ -1111,38 +1236,60 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         if onstart:
             create_args += ["--onstart-cmd", onstart]
         before_ids = {str(i.get("id")) for i in listed if isinstance(i, dict)}
+        if call_deadline - _now() < CREATE_RESERVE_S:
+            return {"refused": True, "reason": _budget_refusal(), "hint": "retry later"}
         try:
-            resp = _vastai_json(*create_args, retries=1)  # never retry a create (double-rent risk)
+            # never retry a create (double-rent risk); the CLI's own retries are why the settle window exists
+            resp = _vastai_json(*create_args, retries=1, timeout=CREATE_TIMEOUT_S)
         except Exception as e:
-            # Outcome unknown (a timeout can follow a server-side success). We still hold the
-            # create lock, so any instance with our label that was not listed before is ours.
-            try:
-                found = [i for i in _instances_list()
-                         if str(i.get("label") or "") == full_label and str(i.get("id")) not in before_ids]
-            except Exception:
-                found = None
+            # Outcome unknown (a timeout can follow a server-side success, and the CLI retries the PUT on
+            # 429/5xx/timeouts, so a final 4xx can mask an earlier success). We still hold the create lock, so
+            # any instance with our label that was not listed before is ours. v1.13.1 (money F1): re-list
+            # SETTLE_RELISTS times, SETTLE_GAP_S apart, before concluding that none is listed.
+            found, relists, relist_failed = [], 0, False
+            for n in range(SETTLE_RELISTS):
+                if n:
+                    _sleep(max(0.0, min(SETTLE_GAP_S, call_deadline - _now())))
+                if _now() >= call_deadline:
+                    break
+                try:
+                    found = [i for i in _instances_list(deadline=call_deadline, timeout=8)
+                             if str(i.get("label") or "") == full_label and str(i.get("id")) not in before_ids]
+                    relists += 1
+                except Exception:
+                    relist_failed = True
+                    continue
+                if found:
+                    break
             api_status = getattr(e, "api_status", None)
+            settled = relists == SETTLE_RELISTS and not relist_failed
             # v1.13: the FULL argv (masked, no length cap) + rc + stderr summary go to the ledger, so a
             # failed create can be reproduced and diagnosed; the returned message keeps the short form.
             _ledger("create_failed", offer_id=offer_id, label=full_label,
                     argv=_mask_full(" ".join(["vastai", *create_args, "--raw"])),
                     rc=getattr(e, "rc", None), stderr=getattr(e, "stderr_summary", None),
                     api_status=api_status, api_msg=getattr(e, "api_msg", None),
-                    error=_mask_full(e), relist=("failed" if found is None else len(found)))
+                    error=_mask_full(e), relist=(len(found) if relists else "failed"), relists=relists,
+                    relist_failed=relist_failed,
+                    note="vastai CLI retries the create PUT on 429/502/503/504/timeouts; the status is the last attempt's")
             if not found:
-                relist = ("a re-list found NO instance with label " + full_label if found is not None
-                          else "the re-list FAILED, so whether an instance exists is not known")
-                if found is not None and api_status is not None and 400 <= api_status < 500:
-                    # The Vast API answered the create with a 4xx (the CLI's HTTPError path, exit 0, empty
-                    # stdout) and the re-list under the create lock shows nothing: refused, not unknown.
-                    return {"created": False, "refused_by_vast": True, "status_code": api_status,
-                            "reason": f"Vast refused the create of offer {offer_id}: {api_status} "
-                            f"{getattr(e, 'api_msg', '')}; {relist}; no retry was made",
-                            "hint": "the offer is likely gone or unavailable; call search_offers again"}
-                return {"created": False, "error": f"create outcome unknown ({e}); {relist}; "
-                        "no retry was made (a create is never retried)",
-                        "hint": "check list_instances before trying another offer; the full command is "
-                        "in the local ledger (event create_failed)"}
+                if relists == 0:
+                    relist = "every re-list FAILED, so whether an instance exists is not known"
+                else:
+                    relist = (f"no instance with label {full_label} was listed in {relists} re-list(s) over "
+                              f"~{(relists - 1) * SETTLE_GAP_S:g} s" + (" (some re-lists failed)" if relist_failed else "")
+                              + "; this is NOT proof that nothing was rented (the vastai CLI retries a create "
+                              "on 429/5xx/timeouts, and the list can lag)")
+                hint = _create_fail_hint(api_status)
+                if settled and api_status in REFUSAL_STATUSES:
+                    # A final 400/403/404/410/422 and a settled empty re-list: most likely refused.
+                    return {"created": False, "refused_by_vast": True, "outcome_certain": False,
+                            "status_code": api_status,
+                            "reason": f"Vast most likely refused the create of offer {offer_id}: {api_status} "
+                            f"{getattr(e, 'api_msg', '')}; {relist}; no retry was made", "hint": hint}
+                return {"created": False, "status_code": api_status,
+                        "error": f"create outcome unknown ({e}); {relist}; "
+                        "no retry was made (a create is never retried)", "hint": hint}
             resp = {"success": True, "new_contract": found[0].get("id"), "recovered_by_label": True}
         resp.pop("instance_api_key", None)  # SECURITY: strip secret
         iid = resp.get("new_contract") or resp.get("instance_id")

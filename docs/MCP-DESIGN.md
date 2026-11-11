@@ -108,6 +108,12 @@ The MCP server is **stateless** and reconnects cleanly on restart. Client auto-r
 | `gpu_per_hour` | GPU-only component |
 | `storage_per_hour` | Storage component for the requested `disk_gb` |
 | `priced_for_disk_gb` | The `disk_gb` value used in the calculation |
+| `inet_down` / `inet_up` | Download / upload speed in Mbit/s, as measured by Vast (v1.13) |
+| `inet_down_cost` / `inet_up_cost` | Bandwidth price in $/GB (says nothing about speed) |
+
+`min_inet_down` (v1.13; Mbit/s, a number 0..100000, None = no filter) adds `inet_down>=N` to the CLI query; the value is sent as a plain decimal (v1.13.1).
+
+**Create outcome (v1.13.1).** A failed create is re-listed 4 times, 4 s apart, under the create lock. `refused_by_vast: true` (`outcome_certain: false`) only for a final 400/403/404/410/422 with four successful empty re-lists; everything else is "create outcome unknown". The vastai CLI retries the create PUT on 429/5xx/timeouts, so an empty re-list is never proof that nothing was rented: every hint says to call `list_instances` before any retry. The whole call is budgeted at 55 s; the create is not attempted with less than 38 s left.
 
 `create_instance` computes the price for the **actual** `disk_gb` requested as `gpu_per_hour + storage_cost × disk_gb / 730`. Both the policy guard and the returned `price_per_hour`/`storage_per_hour` reflect real billing, not the CLI default.
 
