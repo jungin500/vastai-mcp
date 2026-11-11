@@ -155,6 +155,29 @@ def _run(args, timeout=20):
         return subprocess.CompletedProcess(args, 125, "", f"could not run vastai: {e}")
 
 
+def CliError(text, rc=None, stderr_summary=None, api_status=None, api_msg=None):
+    """v1.13: a RuntimeError (the type name stays in the watchdog log) carrying what a caller needs to
+    log a failed vastai call: rc, masked stderr summary, and the Vast API's own (status_code, msg)."""
+    e = RuntimeError(text)
+    e.rc, e.stderr_summary, e.api_status, e.api_msg = rc, stderr_summary, api_status, api_msg
+    return e
+
+
+def _api_error(stderr):
+    """v1.13: vastai 1.0.13 cli/main.py catches requests.HTTPError and, under --raw, prints
+    {"error": true, "status_code": N, "msg": ...} to STDERR and exits 0 with EMPTY stdout (measured: a
+    400 from `search offers --new` gave rc=0, 0 bytes stdout). Returns (status_code, msg) or None."""
+    for line in reversed([l.strip() for l in str(stderr or "").splitlines() if l.strip()]):
+        if line.startswith("{") and '"error"' in line:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(o, dict) and o.get("error") is True and _is_int(o.get("status_code")):
+                return int(o["status_code"]), _mask_msg(str(o.get("msg") or "")[:300])
+    return None
+
+
 def _vastai_json(*args, timeout=20, retries=2, deadline=None):
     # `retries` = total attempts. Read-only calls keep 2; NON-idempotent calls (create
     # instance) MUST pass retries=1: a timeout can follow a server-side success and a
@@ -181,16 +204,23 @@ def _vastai_json(*args, timeout=20, retries=2, deadline=None):
             continue
         # v1.12.1 (r1 m2): the cause first, the (token-free, capped) command last, so a length cap
         # on the message never cuts the exception.
-        raise RuntimeError(f"{_err_summary(proc.stderr or proc.stdout)} "
-                           f"[`vastai {_cmd_text(args)}` failed, rc={proc.returncode}]")
+        raise CliError(f"{_err_summary(proc.stderr or proc.stdout)} "
+                       f"[`vastai {_cmd_text(args)}` failed, rc={proc.returncode}]",
+                       rc=proc.returncode, stderr_summary=_err_summary(proc.stderr))
     txt = proc.stdout.strip()
     starts = [p for p in (txt.find("["), txt.find("{")) if p != -1]
     # strict=False: some `show instance --raw` payloads contain raw control chars
     try:
         return json.loads(txt[min(starts):] if starts else txt, strict=False)
     except ValueError as e:  # v1.12.1 (r1 m1): exit 0 but not JSON, e.g. "failed: 401 unauthorized"
-        raise RuntimeError(f"stdout is not JSON: {_err_summary(proc.stdout)} ({type(e).__name__}) "
-                           f"[`vastai {_cmd_text(args)}` exit 0]") from None
+        api = _api_error(proc.stderr)
+        if api:  # v1.13: the CLI's HTTP-error path (exit 0, empty stdout, JSON error on stderr)
+            raise CliError(f"Vast API error {api[0]}: {api[1]} [`vastai {_cmd_text(args)}` exit 0]",
+                           rc=0, stderr_summary=_err_summary(proc.stderr), api_status=api[0],
+                           api_msg=api[1]) from None
+        raise CliError(f"stdout is not JSON: {_err_summary(proc.stdout)} ({type(e).__name__}); "
+                       f"stderr: {_err_summary(proc.stderr)} [`vastai {_cmd_text(args)}` exit 0]",
+                       rc=0, stderr_summary=_err_summary(proc.stderr)) from None
 
 
 def _cmd_text(args):
@@ -450,6 +480,15 @@ def _mask_msg(msg):
     return t + (" [truncated]" if cut else "")
 
 
+def _mask_full(t):
+    """v1.13: the _mask_msg patterns with NO length cap (ledger copy of a full argv)."""
+    t = str(t)
+    t = _URL_USERINFO_RE.sub("://[MASKED]@", t)
+    t = _URL_QUERY_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
+    t = _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
+    return _BEARER_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+
+
 def _price(v):
     """v1.11.3: a listed price for display: None -> 0 (unchanged), a finite number -> rounded, else None."""
     if v is None:
@@ -639,16 +678,27 @@ def _build_onstart(max_lifetime_minutes=None):
 
 
 def _lookup_offer(offer_id, disk_gb):
-    """Read-only lookup of one offer by id. `search offers id=X` returns [] (measured
-    2026-10-30), so fetch all rentable offers (-n, ~2k rows, ~3.5 s) priced for disk_gb
-    and pick the id. Returns the offer dict or None. Never raises."""
-    try:
-        rows = _vastai_json("search", "offers", "-n", "rentable=true", "--storage", str(disk_gb),
-                            "--limit", "10000", timeout=15)
-    except Exception:
-        return None
-    for o in rows if isinstance(rows, list) else []:
-        if o.get("id") is not None and int(o["id"]) == int(offer_id):
+    """Read-only lookup of one offer by id, priced for disk_gb. Returns the offer dict or None; never raises.
+
+    v1.13 (measured 2026-11-12, vastai 1.0.13): `search offers` returns one BUNDLED row per machine and GPU
+    count, and which of a machine's several asks represents it changes between identical calls (the same
+    RTX 3090 query run twice ~1 min apart shared 34 of 65 ids; the v1.12 `-n rentable=true --limit 10000`
+    scan, 2099 rows, held only 26 of those 65 ids). So a full scan misses rentable ids. `id=X` returns []
+    (measured 2026-10-30), but `-n ask_contract_id=X` returns exactly that ask (the CLI warns "Unrecognized
+    field" on stderr and still sends it). Use it first; the full scan stays as a fallback. A row whose
+    `rentable` is False or `rented` is True is not rentable: None."""
+    queries = (("-n", f"ask_contract_id={int(offer_id)}", "--limit", "5"),
+               ("-n", "rentable=true", "--limit", "10000"))
+    for q in queries:
+        try:
+            rows = _vastai_json("search", "offers", *q[:2], "--storage", str(disk_gb), *q[2:], timeout=15)
+        except Exception:
+            continue
+        for o in rows if isinstance(rows, list) else []:
+            if not isinstance(o, dict) or o.get("id") is None or int(o["id"]) != int(offer_id):
+                continue
+            if o.get("rentable") is False or o.get("rented") is True:
+                return None
             _OFFER_CACHE[int(offer_id)] = o
             return o
     return None
@@ -692,7 +742,7 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
                   num_gpus: int = 1, min_reliability: float = 0.95,
                   region: str | None = None, disk_gb: int = 10, limit: int = 10,
                   datacenter: bool = False, vms_enabled: bool | None = None,
-                  verified: bool = True) -> dict:
+                  verified: bool = True, min_inet_down: float | None = None) -> dict:
     """Search rentable GPU offers, cheapest first.
 
     gpu_name: e.g. "RTX_4090" (replace spaces with underscores); omit for any GPU.
@@ -704,10 +754,13 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
       NOTE: create_instance cannot launch a VM-type instance (vastai CLI 1.0.13 has no
       VM flag; VMs need a VM template via --template_hash) — the field is informational.
     verified: default True; datacenter hosts may be unverified, pass False to include them.
+    min_inet_down: minimum measured download speed in Mbit/s (Vast's `inet_down`), applied in the
+      CLI query (`inet_down>=N`); None = no filter. A low inet_down_cost (price) says nothing about speed.
     Returns {"offers": [...], "count": N, "priced_for_disk_gb": D}. Each offer has
     offer_id, gpu, num_gpus, gpu_ram_gb, price_per_hour (total = gpu_per_hour +
     storage_per_hour), gpu_per_hour, storage_per_hour, reliability, region,
-    direct_port_count, cuda_version.
+    direct_port_count, cuda_version, inet_down / inet_up (Mbit/s, as measured by Vast) and
+    inet_down_cost / inet_up_cost ($/GB).
     """
     gpu_name = gpu_name or None  # "" = no filter
     region = region or None
@@ -715,6 +768,9 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
         if val is not None and not (isinstance(val, str) and _SAFE_QUERY.fullmatch(val)):
             return {"refused": True, "reason": f"{nm}={val!r} is not allowed: only letters, digits, "
                     "'_', '.', '-' (1-40 chars; use underscores for spaces)"}
+    if min_inet_down is not None and (isinstance(min_inet_down, bool) or not _is_num(min_inet_down)
+                                      or not math.isfinite(min_inet_down) or min_inet_down < 0):
+        return {"refused": True, "reason": f"min_inet_down={min_inet_down!r} is not allowed: a finite number >= 0 (Mbit/s)"}
     q = [f"num_gpus={num_gpus}", "rentable=true", f"verified={'true' if verified else 'any'}",
          f"reliability>{min_reliability}", "direct_port_count>=1"]
     if datacenter:
@@ -727,6 +783,8 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
         q.append(f"dph_total<{max_price_per_hour}")
     if region:
         q.append(f"geolocation={region}")
+    if min_inet_down is not None:
+        q.append(f"inet_down>={float(min_inet_down):g}")
     offers = _vastai_json("search", "offers", " ".join(q), "-o", "dph_total",
                           "--storage", str(disk_gb), "--limit", str(limit))
     out = []
@@ -742,6 +800,8 @@ def search_offers(gpu_name: str | None = None, max_price_per_hour: float | None 
             "reliability": round(o.get("reliability") or 0, 3), "region": o.get("geolocation"),
             "direct_port_count": o.get("direct_port_count"), "cuda_version": o.get("cuda_max_good"),
             "datacenter": o.get("hosting_type") == 1, "vms_enabled": bool(o.get("vms_enabled")),
+            "inet_down": o.get("inet_down"), "inet_up": o.get("inet_up"),
+            "inet_down_cost": o.get("inet_down_cost"), "inet_up_cost": o.get("inet_up_cost"),
         })
     return {"offers": out, "count": len(out), "priced_for_disk_gb": disk_gb}
 
@@ -1061,10 +1121,28 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                          if str(i.get("label") or "") == full_label and str(i.get("id")) not in before_ids]
             except Exception:
                 found = None
+            api_status = getattr(e, "api_status", None)
+            # v1.13: the FULL argv (masked, no length cap) + rc + stderr summary go to the ledger, so a
+            # failed create can be reproduced and diagnosed; the returned message keeps the short form.
+            _ledger("create_failed", offer_id=offer_id, label=full_label,
+                    argv=_mask_full(" ".join(["vastai", *create_args, "--raw"])),
+                    rc=getattr(e, "rc", None), stderr=getattr(e, "stderr_summary", None),
+                    api_status=api_status, api_msg=getattr(e, "api_msg", None),
+                    error=_mask_full(e), relist=("failed" if found is None else len(found)))
             if not found:
-                return {"created": False, "error": f"create outcome unknown ({e}); "
-                        + ("no instance with this label found" if found is not None else "instance list failed"),
-                        "hint": "create outcome unknown; check list_instances before retrying"}
+                relist = ("a re-list found NO instance with label " + full_label if found is not None
+                          else "the re-list FAILED, so whether an instance exists is not known")
+                if found is not None and api_status is not None and 400 <= api_status < 500:
+                    # The Vast API answered the create with a 4xx (the CLI's HTTPError path, exit 0, empty
+                    # stdout) and the re-list under the create lock shows nothing: refused, not unknown.
+                    return {"created": False, "refused_by_vast": True, "status_code": api_status,
+                            "reason": f"Vast refused the create of offer {offer_id}: {api_status} "
+                            f"{getattr(e, 'api_msg', '')}; {relist}; no retry was made",
+                            "hint": "the offer is likely gone or unavailable; call search_offers again"}
+                return {"created": False, "error": f"create outcome unknown ({e}); {relist}; "
+                        "no retry was made (a create is never retried)",
+                        "hint": "check list_instances before trying another offer; the full command is "
+                        "in the local ledger (event create_failed)"}
             resp = {"success": True, "new_contract": found[0].get("id"), "recovered_by_label": True}
         resp.pop("instance_api_key", None)  # SECURITY: strip secret
         iid = resp.get("new_contract") or resp.get("instance_id")

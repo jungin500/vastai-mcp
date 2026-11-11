@@ -51,3 +51,15 @@
 - **Generalises to:** for a failing child process, log the LAST non-empty stderr line (a traceback's last line is the
   exception), masked, on one line. Never log only a prefix of stderr. Test it with a fake stderr whose first line is noise
   (`test_watchdog.py` G, `test_offline.py` U4).
+
+## 2026-11-12 — "exit 0, no output" was the API's error, printed to stderr; and offer ids are not stable
+- **Failure 1:** a paid create returned "create outcome unknown (stdout is not JSON: (no output) … exit 0)" four times
+  (Hearth, 2026-11-11). vastai 1.0.13 `cli/main.py` catches `requests.HTTPError` and under `--raw` prints
+  `{"error": true, "status_code": N, "msg": …}` to stderr, then exits 0. We read only stdout. Measured read-only with
+  `vastai search offers -n 'rentable=true id=1' --new --raw`: rc 0, 0 bytes stdout, the 400 on stderr.
+- **Failure 2:** offer ids found with the CLI were "not in the rentable lookup". `search offers` bundles one ask per machine and
+  GPU count and picks a different one per call: the same query twice shared 34 of 65 ids; a 2099-row scan held 26 of 65.
+  `-n ask_contract_id=<id>` finds the exact ask (60 of 60 live).
+- **Generalises to:** exit 0 is not success and stdout is not the whole answer; read stderr on every non-JSON result. A
+  listing of a market is a sample, not a catalogue: look an item up by its own key before concluding it is gone.
+

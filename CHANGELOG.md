@@ -4,6 +4,18 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.13 — 2026-11-12 — create failures logged in full, Vast refusals named, offer lookup by ask id, inet fields and filter
+
+Reported by Hearth (ledger `docs/ledger/rentals.md`, 2026-11-11 A2): two offer ids refused as "not in its rentable lookup", one create "outcome unknown (stdout is not JSON: (no output) … exit 0)".
+
+- ✅ Fail-closed part was already in v1.12.1: an unknown create outcome re-lists by label under the create lock and returns `created: false`; a create is never retried. The `--disk ` with no value in the message was the 80-char cap of `_cmd_text`, not a missing argument (the argv carries `--disk <n>`).
+- 🔎 Cause of "exit 0, no output" (read from vastai 1.0.13 `cli/main.py`): on a `requests.HTTPError` the CLI, under `--raw`, prints `{"error": true, "status_code": N, "msg": ...}` to **stderr** and exits **0** with empty stdout. v1.12.1 read only stdout, so the API's own reason was dropped. Measured read-only: `search offers --new` returned a 400 that way (rc 0, 0 bytes stdout). `_vastai_json` now parses that stderr object and raises with `api_status`/`api_msg`; other exit-0 non-JSON errors now include the stderr summary.
+- 🧱 `create_instance`: on any create failure the ledger gets a `create_failed` line with the FULL argv (masked, no length cap), rc, stderr summary, API status/msg and the re-list result. If the API answered **4xx** and the re-list shows no instance with the label, the result is `refused_by_vast: true` with the status and message (not "unknown"). 5xx, timeouts and no-error cases stay "create outcome unknown". Every failure text says whether the re-list found nothing (or failed) and that no retry was made.
+- 🔎 Lookup misses (measured 2026-11-12): `search offers` returns one bundled row per machine and GPU count, and which ask represents a machine changes between identical calls (same RTX 3090 query twice: 34 of 65 ids shared). The v1.12 `-n rentable=true --limit 10000` scan (2099 rows) held 26 of 65 current 3090 ids. Not a row cap (`--limit 100000` gave 2094), not default filters (`verified=any`, `external=any` same), not `--storage`.
+- 🧱 `_lookup_offer` now asks for the id first with `-n ask_contract_id=<id>` (the CLI warns "Unrecognized field" and still sends it; it returns exactly that ask with `rentable`/`rented`), then falls back to the scan. `rentable: false` or `rented: true` -> not rentable. Price still comes only from the API. Live read-only check: 60 of 60 fresh RTX 3090 ids priced (the old scan would have had 19).
+- ➕ `search_offers`: each row has `inet_down`, `inet_up` (Mbit/s) and `inet_down_cost`, `inet_up_cost` ($/GB); `min_inet_down` (Mbit/s) adds `inet_down>=N` to the CLI query (invalid values refused).
+- 🧪 `test_offline.py` 351 checks (V1–V8). `test_watchdog.py` unchanged, all pass (the exception type in its log stays `RuntimeError`).
+
 ## v1.12.1 — 2026-11-09 — instance list fails closed on short, inconsistent or changed listings (review r1 of v1.12)
 
 - 🧱 A listing is complete only when its length equals the last page's `total_instances` (now required, an int) and every page's `instances_found` equals its length. A short or empty `success:true` list, or the same `id` on two pages, re-runs the whole listing once (rows can move during paging), then raises. `next_token: ""` is treated as the end; the count check guards it.
