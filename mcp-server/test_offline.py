@@ -1215,6 +1215,49 @@ check("(V13) money F7: lookup/list/user carry a deadline; create timeout 20, ret
       o.get("created") is True and all(x[2] is not None for x in seen13 if x[0] != ("create", "instance"))
       and cr == [(("create", "instance"), 20, None, 1)], seen13)
 
+# V16 (verify-r1 N1): the settle window spans real time (sleep SETTLE_GAP_S between re-lists) and only the
+# exact REFUSAL_STATUSES set is "refused_by_vast"
+_slp16 = []
+_sl16_old = server._sleep; server._sleep = lambda x: _slp16.append(x)
+server._vastai_json = _REAL_VASTAI_JSON
+o, led, st = run13(0, "", API404, [])
+server._sleep = _sl16_old
+check("(V16) N1: 404 + empty re-lists -> _sleep(SETTLE_GAP_S) between each of the 4 re-lists ([4,4,4])",
+      len(_slp16) == server.SETTLE_RELISTS - 1 and all(abs(x - server.SETTLE_GAP_S) < 0.5 for x in _slp16)
+      and o.get("refused_by_vast") is True, (_slp16, o))
+for st16 in (425, 409, 500, 401, 408, 429, 451, 502):
+    o, led, st = run13(0, "", api(st16), [])
+    check(f"(V16) N1: status {st16} (outside 400/403/404/410/422) is NOT refused_by_vast",
+          not o.get("refused_by_vast") and "create outcome unknown" in o.get("error", ""), o)
+check("(V16) N1: REFUSAL_STATUSES is exactly {400,403,404,410,422}",
+      server.REFUSAL_STATUSES == frozenset({400, 403, 404, 410, 422}), server.REFUSAL_STATUSES)
+# V16 N2: slow settle re-lists must carry deadline=call_deadline so the whole call stays <= CREATE_DEADLINE_S
+_now16 = server._now; _sl16b = server._sleep; clk16 = {"t": 0.0}
+server._now = lambda: clk16["t"]; server._sleep = lambda x: clk16.__setitem__("t", clk16["t"] + x)
+st16b = {"created": 0, "relists": 0}
+def fj16(*args, timeout=20, deadline=None, **_k):
+    if args[:2] == ("show", "user"): return {"credit": 100}
+    if args[:2] == ("create", "instance"):
+        st16b["created"] += 1; clk16["t"] += 20.0
+        err = RuntimeError("Vast API error 404: gone"); err.api_status = 404; err.rc = 0; raise err
+    if args[:2] == ("show", "instances-v1"):
+        if st16b["created"]:
+            st16b["relists"] += 1
+            # a hung API: a re-list takes 30 s whatever its timeout; only the deadline it is given cuts it
+            # (without deadline=call_deadline _instances_list substitutes its own, much later deadline)
+            clk16["t"] += min(30.0, max(0.0, deadline - clk16["t"])) if deadline is not None else 30.0
+        return V1([])
+    raise AssertionError(args)
+server._vastai_json = fj16; server._OFFER_CACHE.clear()
+server._cache_offer({"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"})
+o = create(offer_id=7, disk_gb=10, label="v16")
+t16 = clk16["t"]
+server._now, server._sleep = _now16, _sl16b
+check("(V16) N2: slow settle re-lists -> whole call <= CREATE_DEADLINE_S, one create, call stops",
+      t16 <= server.CREATE_DEADLINE_S + 1e-9 and st16b["created"] == 1 and st16b["relists"] < 10
+      and not o.get("created"), (t16, st16b, o))
+server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
+
 # V14 (money F6 / evidence F5): _mask_full has no 512-char tail; ledger file is 0600
 lng = "--onstart-cmd export token=" + "S" * 900 + "TAIL; Authorization: Bearer " + "B" * 700 + "END https://u:" + "p" * 600 + "@h/x?" + "q" * 700
 mf = server._mask_full(lng)
