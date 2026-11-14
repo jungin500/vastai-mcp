@@ -1466,5 +1466,43 @@ check("(R1-S7) e2e/mcp.json env has no VASTAI_MCP_LABEL_PREFIX", "VASTAI_MCP_LAB
 server._limits = _lim_r; server._sleep = _sleep_r
 server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
 
+# v1.14.1 (range r1 re-verify): S4 masking is linear and runs on the capped tail; no over-masking of non-secrets
+import time as _tm2
+for _pat in ("://x", "a://", "://x?", "://a@", "eyJ-", "sk-", "-p ", "bearer ", "key=", "x://y?a=b#", "://x?&"):
+    _adv = _pat * (80000 // len(_pat))
+    _t0 = _tm2.time(); _try(lambda: server._mask_full(_adv)); _try(lambda: server._mask_msg(_adv)); _dt = _tm2.time() - _t0
+    check(f"(R2-S4) 80 000 chars of {_pat!r} mask in < 1 s", _dt < 1.0, round(_dt, 3))
+_big = "://x" * 250000 + "\nTAILMARK token=TAILSEK\n"
+_mt = _try(lambda: server._mask_tail(_big, 65536))
+check("(R2-S4) _mask_tail on 1 MB keeps the tail, masked, capped, flagged", isinstance(_mt, tuple) and len(_mt[0]) <= 65536
+      and "TAILMARK" in _mt[0] and "TAILSEK" not in _mt[0] and _mt[1] == len(_big) and _mt[2] is True, str(_mt)[-120:])
+server._vastai_json = lambda *a, **k: {"id": 5, "label": "mcp-master-job", "actual_status": "running", "public_ipaddr": "127.0.0.1", "direct_port_start": 2222}
+_ssh_r2 = server._ssh
+server._ssh = lambda inst, cmd, **k: {"mode": "direct", "exit_code": 0, "stdout": _big, "stderr": "://x" * 50000, "attempts": 1}
+_t0 = _tm2.time(); o = _try(lambda: tool("run_remote")(5, "cat big")); _dt = _tm2.time() - _t0
+server._ssh = _ssh_r2
+check("(R2-S4) run_remote on 1 MB hostile stdout returns in < 2 s, tail kept, truncated", _dt < 2.0 and isinstance(o, dict)
+      and o.get("stdout_truncated") is True and "TAILMARK" in o.get("stdout", "") and "TAILSEK" not in _jr.dumps(o), (round(_dt, 3), str(o)[-120:]))
+_run_r2 = server._run
+server._run = lambda args, timeout=20: _spr.CompletedProcess(args, 0, "://x" * 250000 + "\nLOGTAIL api_key=LOGSEK2\n", "")
+_t0 = _tm2.time(); o = _try(lambda: tool("get_logs")(5)); _dt = _tm2.time() - _t0
+server._run = _run_r2
+check("(R2-S4) get_logs on 1 MB hostile output returns in < 2 s, tail kept, truncated", _dt < 2.0 and isinstance(o, dict)
+      and o.get("logs_truncated") is True and "LOGTAIL" in (o.get("logs") or "") and "LOGSEK2" not in _jr.dumps(o), (round(_dt, 3), str(o)[-120:]))
+server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
+for nm, fn in (("_mask_msg", server._mask_msg), ("_mask_full", server._mask_full)):
+    for keep in ("docker run -p 8080:80 img", "docker run -p 127.0.0.1:8080:80/tcp img", "python train.py -p 5",
+                 "GET https://x/a?b=1", "GET https://x/list?page=2&b=1"):
+        out = _try(lambda: fn(keep))
+        check(f"(R2-OM) {nm} keeps non-secret {keep!r}", out == keep, out)
+    for raw, sec in (("https://x/a?b=1&token=QT1", "QT1"), ("https://x/a?page=2&api_key=QK2", "QK2"),
+                     ("https://x/a?password=QP3", "QP3"), ("https://x/a?client_secret=QS4", "QS4"),
+                     ("https://x/a?auth=QA5", "QA5"), ("https://s3/x?X-Amz-Signature=QG6&X-Amz-Credential=QC7", "QG6"),
+                     ("https://s3/x?X-Amz-Signature=QG6&X-Amz-Credential=QC7", "QC7"), ("https://x/a?sig=12345", "12345"),
+                     ("https://x/a?key=999", "999"), ("https://x/a?b=QV8", "QV8"), ("docker login -p 12x45 r", "12x45"),
+                     ("docker login --password 8080 r", "8080"), ("https://x/a?u=1", "u=1"), ("https://x/a?user=7", "user=7")):
+        out = _try(lambda: fn(raw))
+        check(f"(R2-OM) {nm} still masks {sec!r} in {raw!r}", isinstance(out, str) and sec not in out and "[MASKED]" in out, out)
+
 print("FAILED" if fails else "ALL PASS", fails)
 sys.exit(1 if fails else 0)

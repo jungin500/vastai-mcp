@@ -507,8 +507,6 @@ MAX_LABEL_SUFFIX = 48  # v1.11.2: the full label mcp-<consumer>-<suffix> stays s
 MAX_STATUS_MSG = 512  # v1.11.3: status_msg is cut BEFORE any regex runs
 # v1.11.3: every pattern starts at a literal or a fixed-length alternative and has no nested or
 # overlapping quantifiers, so each runs in linear time on the (already bounded) text.
-_URL_USERINFO_RE = re.compile(r"://[^\s/@?#]{1,512}@")
-_URL_QUERY_RE = re.compile(r"(://[^\s?#]{0,512})\?[^\s#]{0,512}")
 # v1.14 (range r1 S1): the value after `authorization:` includes its scheme word (Basic/Bearer/Token/Digest/
 # Negotiate), so `Authorization: Basic <creds>` masks the credentials, not just "Basic".
 _AUTH_SCHEME = r"(?:(?:bearer|basic|token|digest|negotiate)[ \t]{1,8})?"
@@ -520,7 +518,7 @@ _BEARER_RE = re.compile(r"(?i)(bearer[ \t]{1,8})[^\s\"'&,;}]{1,512}")
 _PASSFLAG_RE = re.compile(r"((?:^|[ \t])(?:-p|--password)(?:[ \t]{1,8}|=))[^\s\"']{1,512}")
 _TOKEN_SHAPE_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,512}|github_pat_[A-Za-z0-9_]{20,512}"
                              r"|hf_[A-Za-z0-9]{20,512}|sk-[A-Za-z0-9_-]{20,512}"
-                             r"|eyJ[A-Za-z0-9_-]{5,512}\.[A-Za-z0-9_-]{5,512}\.[A-Za-z0-9_-]{5,512})")
+                             r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,512}\.[A-Za-z0-9_-]{5,512}\.[A-Za-z0-9_-]{5,512})")
 
 
 def _mask_msg(msg):
@@ -531,11 +529,10 @@ def _mask_msg(msg):
     t = msg if isinstance(msg, str) else str(msg)
     cut = len(t) > MAX_STATUS_MSG
     t = t[:MAX_STATUS_MSG]
-    t = _URL_USERINFO_RE.sub("://[MASKED]@", t)
-    t = _URL_QUERY_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
+    t = _mask_urls(t)
     t = _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
     t = _BEARER_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
-    t = _PASSFLAG_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    t = _PASSFLAG_RE.sub(_passflag_sub, t)
     t = _TOKEN_SHAPE_RE.sub("[MASKED]", t)
     return t + (" [truncated]" if cut else "")
 
@@ -543,27 +540,97 @@ def _mask_msg(msg):
 # v1.13.1 (money F6 / evidence F5): unbounded copies for _mask_full, so a value longer than 512 chars (e.g. in
 # an --onstart-cmd body) is masked whole, not up to char 512 with its tail left in the ledger. Each pattern is
 # still linear (a literal start, no nested quantifiers).
-_URL_USERINFO_FULL_RE = re.compile(r"://[^\s/@?#]+@")
-_URL_QUERY_FULL_RE = re.compile(r"(://[^\s?#]*)\?[^\s#]*")
 _SECRET_KV_FULL_RE = re.compile(r"(?i)(token|api[-_]?key|key|secret|passw(?:or)?d|authorization|bearer)"
                                 r"([\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)" + _AUTH_SCHEME + r"[^\s\"'&,;}]*")
 _BEARER_FULL_RE = re.compile(r"(?i)(bearer[ \t]{1,8})[^\s\"'&,;}]+")
 _PASSFLAG_FULL_RE = re.compile(r"((?:^|[ \t])(?:-p|--password)(?:[ \t]{1,8}|=))[^\s\"']+")
 _TOKEN_SHAPE_FULL_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
                                   r"|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}"
-                                  r"|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})")
+                                  r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})")
 
 
 def _mask_full(t):
     """v1.13: the _mask_msg patterns with NO length cap (ledger copy of a full argv). v1.13.1: the value
     parts have no upper bound either."""
     t = str(t)
-    t = _URL_USERINFO_FULL_RE.sub("://[MASKED]@", t)
-    t = _URL_QUERY_FULL_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
+    t = _mask_urls(t)
     t = _SECRET_KV_FULL_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
     t = _BEARER_FULL_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
-    t = _PASSFLAG_FULL_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    t = _PASSFLAG_FULL_RE.sub(_passflag_sub, t)
     return _TOKEN_SHAPE_FULL_RE.sub("[MASKED]", t)
+
+
+# v1.14.1 (range r1 S4): the URL regexes rescanned the rest of the text from every "://" (quadratic: 80 000
+# chars of "://x" took 28 s). This scanner visits each char a bounded number of times: after a "://" fails or
+# matches, the next search starts at the stop char it found (any "://" before it would stop there too).
+_URL_UI_STOP = re.compile(r"[\s/@?#]")
+_URL_Q_STOP = re.compile(r"[\s?#]")
+_URL_Q_END = re.compile(r"[\s#]")
+# v1.14.1 (range r1 minor): a query param keeps its value only when its name is not secret-like AND the value
+# is a short number or boolean (`?page=2`, `?b=1`); every other value, and a part with no "=", stays masked.
+# Identity names (u, user, uid, login, email, account) count as secret-like too (v1.14 R3 check: `&u=1` masked).
+_SECRET_PARAM_RE = re.compile(r"(?i)token|key|secret|pass|pwd|auth|sig|cred|session|code|jwt|bearer"
+                              r"|user|login|email|account|acct|^u$|^uid$")
+_SAFE_PARAM_VAL_RE = re.compile(r"(?i)[0-9]{1,12}|true|false|yes|no|on|off")
+# `-p 8080:80`, `-p 127.0.0.1:8080:80/tcp`, `-p 5`: a port spec after -p is kept; --password is always masked.
+_PORT_SPEC_RE = re.compile(r"(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}:)?[0-9]{1,5}(?:-[0-9]{1,5})?"
+                           r"(?::[0-9]{1,5}(?:-[0-9]{1,5})?){0,2}(?:/(?:tcp|udp|sctp))?")
+
+
+def _passflag_sub(m):
+    flag, val = m.group(1), m.group(0)[len(m.group(1)):]
+    if flag.strip().startswith("-p") and not flag.strip().startswith("--") and _PORT_SPEC_RE.fullmatch(val):
+        return m.group(0)
+    return flag + "[MASKED]"
+
+
+def _mask_query(q):
+    parts = []
+    for part in q.split("&"):
+        name, eq, val = part.partition("=")
+        if not part or (eq and not _SECRET_PARAM_RE.search(name) and _SAFE_PARAM_VAL_RE.fullmatch(val)):
+            parts.append(part)
+        elif eq:
+            parts.append(name + "=[MASKED]")
+        else:
+            parts.append("[MASKED]")
+    return "&".join(parts)
+
+
+def _mask_urls(t):
+    """URL userinfo (`://user:pw@`) and query values, in linear time."""
+    out, i, p, n = [], 0, t.find("://"), len(t)
+    while p != -1:  # userinfo
+        m = _URL_UI_STOP.search(t, p + 3)
+        e = m.start() if m else n
+        if m and t[e] == "@" and e > p + 3:
+            out.append(t[i:p + 3]); out.append("[MASKED]"); i = e
+        p = t.find("://", max(e, p + 3))
+    out.append(t[i:]); t = "".join(out)
+    out, i, p, n = [], 0, t.find("://"), len(t)
+    while p != -1:  # query
+        m = _URL_Q_STOP.search(t, p + 3)
+        e = m.start() if m else n
+        if m and t[e] == "?":
+            m2 = _URL_Q_END.search(t, e + 1)
+            qe = m2.start() if m2 else n
+            out.append(t[i:e + 1]); out.append(_mask_query(t[e + 1:qe])); i = e = qe
+        p = t.find("://", max(e, p + 3))
+    out.append(t[i:])
+    return "".join(out)
+
+
+MASK_WINDOW_SLACK = 4096  # chars masked before the kept tail, so a secret cut at the edge is masked whole
+
+
+def _mask_tail(text, keep):
+    """v1.14.1 (range r1 S4): cut FIRST (the last keep+slack chars), then mask, then keep the last `keep`.
+    Masking time is bounded by the window, never by the remote output's size. Returns (text, total_chars, cut)."""
+    t = text if isinstance(text, str) else str(text or "")
+    total = len(t)
+    w = t[-(keep + MASK_WINDOW_SLACK):] if total > keep + MASK_WINDOW_SLACK else t
+    m = _mask_full(w)
+    return m[-keep:], total, total > keep
 
 
 def _price(v):
@@ -1121,8 +1188,13 @@ def get_logs(instance_id: int, tail: int = 100) -> dict:
     if proc.returncode != 0 or "Traceback (most recent call last)" in (proc.stderr or ""):
         return {"instance_id": instance_id, "logs": None,
                 "note": "logs not available yet (instance not running). Use creation_status() for progress."}
-    # v1.14 (range r1 S4): masked whole first (a Jupyter ?token=… URL, key=… lines), then cut.
-    return {"instance_id": instance_id, "logs": _mask_full(proc.stdout or "")[-4000:]}
+    # v1.14.1 (range r1 S4): cut to the tail first, then masked (a Jupyter ?token=… URL, key=… lines).
+    logs, total, cut = _mask_tail(proc.stdout or "", 4000)
+    r = {"instance_id": instance_id, "logs": logs}
+    if cut:
+        r["logs_truncated"] = True
+        r["logs_total_chars"] = total
+    return r
 
 
 @mcp.tool
@@ -1225,14 +1297,13 @@ def run_remote(instance_id: int, command: str, timeout_seconds: int = 30) -> dic
     budget = max(5, 48 - int(time.time() - t0))
     t = max(1, min(int(timeout_seconds or 30), 40, budget))
     r = _ssh(d, command, timeout=t, max_total=budget)
-    # v1.14 (range r1 S4): stdout/stderr masked whole, then stdout capped at RUN_REMOTE_STDOUT_MAX (the tail).
-    out = _mask_full(r.get("stdout") or "")
-    if len(out) > RUN_REMOTE_STDOUT_MAX:
-        r["stdout_truncated"] = True
-        r["stdout_total_chars"] = len(out)
-        out = out[-RUN_REMOTE_STDOUT_MAX:]
-    r["stdout"] = out
-    r["stderr"] = _mask_full(r.get("stderr") or "")
+    # v1.14.1 (range r1 S4): stdout/stderr cut to the last RUN_REMOTE_STDOUT_MAX chars FIRST, then masked.
+    for k in ("stdout", "stderr"):
+        out, total, cut = _mask_tail(r.get(k) or "", RUN_REMOTE_STDOUT_MAX)
+        if cut:
+            r[k + "_truncated"] = True
+            r[k + "_total_chars"] = total
+        r[k] = out
     return r
 
 

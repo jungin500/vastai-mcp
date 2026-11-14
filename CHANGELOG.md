@@ -4,6 +4,13 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.14.1 — 2026-11-14 — fresh verifier's rejection of v1.14 (docs/reviews/v1.14-range-review-r1.md) fixed
+Fixer ln-vastai-fix-r4.
+- 🔒 S4 (major): `run_remote` stdout/stderr and `get_logs` output are cut to the tail FIRST (window = kept size + 4096 chars, so a secret at the edge is still masked whole), then masked, then cut to the kept size (64 KiB for run_remote, 4000 for get_logs, unchanged). New `stderr_truncated`/`stderr_total_chars`, `logs_truncated`/`logs_total_chars`. URL userinfo/query masking is a linear scanner (`_mask_urls`) instead of regexes that rescanned from every `://` (80 000 chars of `://x`: 28 s → ~0.01 s); the JWT shape needs no class char before `eyJ` (was quadratic on `eyJ-eyJ-…`). 1 MB of hostile output now returns in well under 1 s.
+- 🔒 Over-masking (minor): `-p <port spec>` (`-p 8080:80`, `-p 127.0.0.1:8080:80/tcp`, `-p 5`) is kept; any other `-p` value and every `--password` value are still masked. A URL query param is kept only when its name is not secret- or identity-like (token, key, secret, pass, pwd, auth, sig, cred, session, code, jwt, bearer, user, login, email, account, u, uid) AND its value is a 1-12 digit number or boolean (`?b=1`, `?page=2`); every other value (e.g. `?q=qs999`, `?b=QV8`) and a part with no `=` stay masked. Trade-off: a purely numeric `-p` value of up to 5 digits (a port shape) is not treated as a password.
+- 🧪 E5: watchdog checks that a ledger create line written with string id "8"/"9" is found for int id 8/9 (fails if `_ledger_creates` stops keying by `_norm_id`).
+- 🧪 `test_offline.py` 515 PASS, `test_watchdog.py` 70 PASS, stub `vastai` called 0 times. New checks fail on 533190e (see FIX-r2.md).
+
 ## v1.14 — 2026-11-14 — range review r1 (6a06145..6581e80) fixes
 Reviewers ln-vastai-review-money-r1 / -sec-r1 / -exec-r1; lead's classification JUDGE-r1.md. DECISION (M4) and DEFERRED items untouched.
 - 💰 X1 (major): the price cap uses the HIGHER of `dph_base + storage_cost*disk/730` (only when both are finite numbers) and a valid `dph_total`; a missing `storage_cost` no longer counts as free (0.01 base vs 0.9 total was created under a 0.50 cap). Neither valid → refused.
