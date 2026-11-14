@@ -139,7 +139,7 @@ c = setup([{"id": 21, "label": "mcp-l", "start_date": NOW - 90 * 60}], [cre(21, 
 go(); check("F3 start 60 min before ledger create ts rejected (ledger age 30 < 60 kept)", c == [] and "rejected" in LOG(), (c, LOG()))
 c = setup([{"id": 22, "label": "mcp-m", "start_date": NOW - 63 * 60}], [cre(22, 60, ts=NOW - 61 * 60)])
 go(); check("F3 start 2 min before ledger ts accepted (age 63 > 60 destroyed)", c == [22], c)
-for bad in (True, "1", 1.0, None, -1):
+for bad in (True, 1.0, None, -1, "-1", "1.0", " 1", "0"):  # v1.14 E5: "1" is now a valid id
     c = setup([{"id": bad, "label": "mcp-n", "start_date": NOW - 999 * 60}], [cre(1, 60, ts=NOW - 999 * 60)])
     go(); check(f"F3 id {bad!r} rejected, nothing destroyed", c == [] and "invalid_id" in kinds(), (c, kinds()))
 # finding 5 via 3: stop/start reset -> older ledger age wins
@@ -260,5 +260,20 @@ check("H v1.12.1 page-2 failure: exit 2, no destroy, cause logged masked",
       rc == 2 and not any(c[:2] == ["destroy", "instance"] for c in cli2) and "page two down" in LOG() and "SEKRIT3" not in LOG(),
       (rc, cli2, LOG()[-300:]))
 server._vastai_json = server._run = _no_api
+# ---- v1.14 range review r1 ----
+import stat as _st
+c = setup([{"id": "5", "label": "mcp-a", "start_date": NOW - 9999 * 60}])
+go(); check("R1-E5 an mcp- instance listed with id '5' (string) is destroyed as 5", c == [5], (c, kinds()))
+c = setup([{"id": "6", "label": "mcp-b", "start_date": NOW - 10 * 60}], [cre(6, 60, ts=NOW - 61 * 60)])
+go(); check("R1-E5 a string id '6' finds its ledger create line (int 6) -> ledger age 61 > 60 destroyed", c == [6], (c, LOG()[-300:]))
+setup([{"id": 7, "label": "mcp-c", "start_date": "garbage"}])
+for pth in (watchdog.LOG_PATH, watchdog.ALERT_PATH):
+    pth.parent.mkdir(parents=True, exist_ok=True); pth.touch(); os.chmod(pth, 0o644)
+go()
+for nm, pth in (("log", watchdog.LOG_PATH), ("alert", watchdog.ALERT_PATH), ("heartbeat", watchdog.HEARTBEAT_PATH),
+                ("fails", watchdog.FAILS_PATH), ("seen", watchdog.SEEN_PATH), ("lock", watchdog.LOCK_PATH)):
+    mode = _st.S_IMODE(os.stat(pth).st_mode) if pth.exists() else None
+    check(f"R1-S3 watchdog {nm} file is 0600", mode == 0o600, oct(mode) if mode is not None else "missing")
+
 print(f"\n{'ALL PASS' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

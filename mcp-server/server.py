@@ -434,7 +434,8 @@ def _create_lock():
     fd = None
     try:
         LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(LOCK_PATH), os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(str(LOCK_PATH), os.O_RDWR | os.O_CREAT, 0o600)  # v1.14 (range r1 S3)
+        os.fchmod(fd, 0o600)
         deadline = time.time() + LOCK_TIMEOUT_S
         got = False
         while True:
@@ -508,9 +509,18 @@ MAX_STATUS_MSG = 512  # v1.11.3: status_msg is cut BEFORE any regex runs
 # overlapping quantifiers, so each runs in linear time on the (already bounded) text.
 _URL_USERINFO_RE = re.compile(r"://[^\s/@?#]{1,512}@")
 _URL_QUERY_RE = re.compile(r"(://[^\s?#]{0,512})\?[^\s#]{0,512}")
+# v1.14 (range r1 S1): the value after `authorization:` includes its scheme word (Basic/Bearer/Token/Digest/
+# Negotiate), so `Authorization: Basic <creds>` masks the credentials, not just "Basic".
+_AUTH_SCHEME = r"(?:(?:bearer|basic|token|digest|negotiate)[ \t]{1,8})?"
 _SECRET_KV_RE = re.compile(r"(?i)(token|api[-_]?key|key|secret|passw(?:or)?d|authorization|bearer)"
-                           r"([\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)(?:bearer[ \t]{1,8})?[^\s\"'&,;}]{0,512}")
+                           r"([\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)" + _AUTH_SCHEME + r"[^\s\"'&,;}]{0,512}")
 _BEARER_RE = re.compile(r"(?i)(bearer[ \t]{1,8})[^\s\"'&,;}]{1,512}")
+# v1.14 (range r1 S1): `docker login -p X` / `--password X` / `--password=X`, and bare token shapes with no
+# keyword (GitHub ghp_/gho_/ghu_/ghs_/ghr_ and github_pat_, Hugging Face hf_, sk-, JWT). Linear: literal start.
+_PASSFLAG_RE = re.compile(r"((?:^|[ \t])(?:-p|--password)(?:[ \t]{1,8}|=))[^\s\"']{1,512}")
+_TOKEN_SHAPE_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,512}|github_pat_[A-Za-z0-9_]{20,512}"
+                             r"|hf_[A-Za-z0-9]{20,512}|sk-[A-Za-z0-9_-]{20,512}"
+                             r"|eyJ[A-Za-z0-9_-]{5,512}\.[A-Za-z0-9_-]{5,512}\.[A-Za-z0-9_-]{5,512})")
 
 
 def _mask_msg(msg):
@@ -525,6 +535,8 @@ def _mask_msg(msg):
     t = _URL_QUERY_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
     t = _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
     t = _BEARER_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    t = _PASSFLAG_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    t = _TOKEN_SHAPE_RE.sub("[MASKED]", t)
     return t + (" [truncated]" if cut else "")
 
 
@@ -534,8 +546,12 @@ def _mask_msg(msg):
 _URL_USERINFO_FULL_RE = re.compile(r"://[^\s/@?#]+@")
 _URL_QUERY_FULL_RE = re.compile(r"(://[^\s?#]*)\?[^\s#]*")
 _SECRET_KV_FULL_RE = re.compile(r"(?i)(token|api[-_]?key|key|secret|passw(?:or)?d|authorization|bearer)"
-                                r"([\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)(?:bearer[ \t]{1,8})?[^\s\"'&,;}]*")
+                                r"([\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)" + _AUTH_SCHEME + r"[^\s\"'&,;}]*")
 _BEARER_FULL_RE = re.compile(r"(?i)(bearer[ \t]{1,8})[^\s\"'&,;}]+")
+_PASSFLAG_FULL_RE = re.compile(r"((?:^|[ \t])(?:-p|--password)(?:[ \t]{1,8}|=))[^\s\"']+")
+_TOKEN_SHAPE_FULL_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+                                  r"|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}"
+                                  r"|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})")
 
 
 def _mask_full(t):
@@ -545,7 +561,9 @@ def _mask_full(t):
     t = _URL_USERINFO_FULL_RE.sub("://[MASKED]@", t)
     t = _URL_QUERY_FULL_RE.sub(lambda m: m.group(1) + "?[MASKED]", t)
     t = _SECRET_KV_FULL_RE.sub(lambda m: m.group(1) + m.group(2) + "[MASKED]", t)
-    return _BEARER_FULL_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    t = _BEARER_FULL_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    t = _PASSFLAG_FULL_RE.sub(lambda m: m.group(1) + "[MASKED]", t)
+    return _TOKEN_SHAPE_FULL_RE.sub("[MASKED]", t)
 
 
 def _price(v):
@@ -608,12 +626,27 @@ def _managed_instance(instance_id, tool, timeout=8):
     return d, None
 
 
+_ID_STR_RE = re.compile(r"[0-9]{1,18}")
+
+
+def _norm_id(v):
+    """v1.14 (range r1 E4/E5): an instance id as a positive int, or None. Accepts an int (not bool) or a string
+    of 1-18 ASCII digits; a float, bool, signed/blank/odd string or anything else is no id."""
+    if _is_int(v):
+        return v if v > 0 else None
+    if isinstance(v, str) and _ID_STR_RE.fullmatch(v):
+        n = int(v)
+        return n if n > 0 else None
+    return None
+
+
 def _same_id(entry, instance_id):
-    """True if a list entry carries this id. A missing or non-numeric id is no match."""
-    try:
-        return isinstance(entry, dict) and int(entry.get("id")) == int(instance_id)
-    except (TypeError, ValueError, OverflowError):
+    """True if a list entry carries this id. v1.14 (range r1 E4): both ids must be ints or digit strings
+    (_norm_id); a float (1.9) or bool (True) id no longer matches 1."""
+    if not isinstance(entry, dict):
         return False
+    a, b = _norm_id(entry.get("id")), _norm_id(instance_id)
+    return a is not None and a == b
 
 
 def _ssh_endpoint(inst):
@@ -639,7 +672,11 @@ def _ssh(inst, command, timeout=30, retries=6, delay=4, max_total=SSH_CALL_BUDGE
     if not host:
         return {"mode": None, "exit_code": -1, "stdout": "",
                 "stderr": "no SSH endpoint available yet (is the instance running?)"}
-    opts = ["-i", SSH_KEY, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    # v1.14 (range r1 S2): the host is a third party's; ignore ~/.ssh/config (-F /dev/null), offer only the
+    # tool's own key, never forward the agent, ports or X11, and never run a LocalCommand.
+    opts = ["-F", "/dev/null", "-i", SSH_KEY, "-o", "IdentitiesOnly=yes", "-o", "ForwardAgent=no",
+            "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "ForwardX11=no",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", "-p", str(port)]
     target = f"root@{host}"
@@ -783,6 +820,55 @@ def _lookup_offer(offer_id, disk_gb, deadline=None):
     return None, f"offer {want} not found among rentable offers (looked up by id and by scan; it may be rented or gone)"
 
 
+PENDING_CREATE_WINDOW_S = 600  # v1.14 (range r1 M3)
+
+
+def _pending_creates(listed, now=None):
+    """v1.14 (range r1 M3): this checkout's ledger `create` lines (and `create_failed` lines whose outcome was
+    not a Vast refusal) from the last PENDING_CREATE_WINDOW_S seconds that the instance list does not show yet
+    and that no later destroy line covers. Each is {"label", "dph_total"} for the guards (a missing or bad
+    price counts at the cap in _burn_of). An unreadable ledger adds nothing (the list stays the primary check)."""
+    now = time.time() if now is None else now
+    ids = {_norm_id(i.get("id")) for i in listed if isinstance(i, dict)} - {None}
+    labels = {i.get("label") for i in listed if isinstance(i, dict)}
+    recent, gone = {}, set()
+    try:
+        with open(LEDGER) as f:
+            lines = f.readlines()
+    except Exception:
+        return []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        ev = e.get("event")
+        if ev in ("destroy", "watchdog_destroy"):
+            gone.add(_norm_id(e.get("instance_id")))
+            continue
+        ts = e.get("ts")
+        if not _is_num(ts) or not (now - PENDING_CREATE_WINDOW_S <= ts <= now + 60):
+            continue
+        if ev == "create" or (ev == "create_failed" and e.get("outcome") != "refused_by_vast"):
+            lbl = e.get("label")
+            if not isinstance(lbl, str):
+                continue
+            iid = _norm_id(e.get("instance_id"))
+            recent[(iid, lbl) if iid is not None else (None, lbl, ts)] = {
+                "label": lbl, "dph_total": e.get("dph_total"), "_id": iid}
+    out = []
+    for p in recent.values():
+        iid = p.pop("_id")
+        if iid is not None and (iid in ids or iid in gone):
+            continue
+        if iid is None and p["label"] in labels:
+            continue
+        out.append(p)
+    return out
+
+
 def _budget_refusal():
     return (f"not enough time left in this call to create and confirm within the MCP tool limit "
             f"(the create plus its settle re-lists need {CREATE_RESERVE_S:g} s of a {CREATE_DEADLINE_S:g} s budget); "
@@ -808,6 +894,25 @@ def _create_fail_hint(status):
     if isinstance(status, int) and status >= 500:
         return first + f"Vast server error ({status}); an earlier attempt may have succeeded"
     return first + "the full command is in the local ledger (event create_failed)"
+
+
+def _offer_price(offer, disk_gb):
+    """v1.14 (range r1 X1): (dph, base, storage_hr) for the cap, or (None, 0, 0). The computed price is
+    dph_base + storage_cost * disk_gb / 730 only when BOTH are finite numbers (base > 0, storage >= 0); a
+    missing storage_cost no longer counts as free. The cap uses the HIGHER of the computed price and a valid
+    dph_total (> 0); with neither valid the price is unknown and the create is refused."""
+    b, sc, tot = offer.get("dph_base"), offer.get("storage_cost"), offer.get("dph_total")
+    comp = base = storage_hr = None
+    if _is_num(b) and b > 0 and _is_num(sc) and sc >= 0:
+        base, storage_hr = float(b), float(sc) * disk_gb / 730.0
+        comp = base + storage_hr
+    cands = [x for x in (comp, float(tot) if _is_num(tot) and tot > 0 else None) if x is not None]
+    if not cands:
+        return None, 0.0, 0.0
+    dph = round(max(cands), 4)
+    if base is None:  # only dph_total is known: report it as the whole price
+        base, storage_hr = dph, 0.0
+    return dph, base, storage_hr
 
 
 _SAFE_QUERY = re.compile(r"[A-Za-z0-9_.-]{1,40}")
@@ -837,14 +942,26 @@ def budget_status() -> dict:
         insts = _instances_list()
         running = [i for i in insts if str(i.get("actual_status")).lower() == "running"]
         burn = round(sum(float(i.get("dph_total") or 0) for i in running), 4)
+        others = len(insts) - len(running)
+        # v1.14 (range r1 M9): a stopped/exited instance still bills its disk; never say "nothing is running"
+        # (or "unlimited") while any instance exists.
+        if burn > 0:
+            note = f"~{round(credit / burn, 1)} h until credit exhausted at current burn"
+        elif others:
+            note = (f"no running burn counted, but {others} non-running instance(s) exist; stopped instances "
+                    "still bill storage, so credit still drains (destroy them to stop billing)")
+        else:
+            note = "unlimited — no instance exists"
+        if burn > 0 and others:
+            note += f"; plus storage of {others} non-running instance(s), not counted"
         return {
             "credit_usd": round(credit, 4),
             "running_instances": len(running),
+            "non_running_instances": others,
             "total_instances": len(insts),
             "burn_rate_usd_per_hr": burn,
             "runway_hours": (round(credit / burn, 2) if burn > 0 else None),
-            "runway_note": ("unlimited — nothing is running" if burn == 0
-                            else f"~{round(credit / burn, 1)} h until credit exhausted at current burn"),
+            "runway_note": note,
             "credit_only_account": bool(user.get("billing_creditonly")),
         }
     except Exception as e:
@@ -1004,7 +1121,8 @@ def get_logs(instance_id: int, tail: int = 100) -> dict:
     if proc.returncode != 0 or "Traceback (most recent call last)" in (proc.stderr or ""):
         return {"instance_id": instance_id, "logs": None,
                 "note": "logs not available yet (instance not running). Use creation_status() for progress."}
-    return {"instance_id": instance_id, "logs": (proc.stdout or "")[-4000:]}
+    # v1.14 (range r1 S4): masked whole first (a Jupyter ?token=… URL, key=… lines), then cut.
+    return {"instance_id": instance_id, "logs": _mask_full(proc.stdout or "")[-4000:]}
 
 
 @mcp.tool
@@ -1106,7 +1224,19 @@ def run_remote(instance_id: int, command: str, timeout_seconds: int = 30) -> dic
                 "hint": "use wait_for_running()/creation_status() first"}
     budget = max(5, 48 - int(time.time() - t0))
     t = max(1, min(int(timeout_seconds or 30), 40, budget))
-    return _ssh(d, command, timeout=t, max_total=budget)
+    r = _ssh(d, command, timeout=t, max_total=budget)
+    # v1.14 (range r1 S4): stdout/stderr masked whole, then stdout capped at RUN_REMOTE_STDOUT_MAX (the tail).
+    out = _mask_full(r.get("stdout") or "")
+    if len(out) > RUN_REMOTE_STDOUT_MAX:
+        r["stdout_truncated"] = True
+        r["stdout_total_chars"] = len(out)
+        out = out[-RUN_REMOTE_STDOUT_MAX:]
+    r["stdout"] = out
+    r["stderr"] = _mask_full(r.get("stderr") or "")
+    return r
+
+
+RUN_REMOTE_STDOUT_MAX = 65536  # chars; v1.14 (range r1 S4)
 
 
 # ---- tools: guarded lifecycle ----
@@ -1178,13 +1308,8 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         if offer is None:
             return {"refused": True, "reason": f"{why_not}; so the price of offer {offer_id} cannot be "
                     "determined; nothing was created", "hint": "call search_offers again"}
-    try:
-        base = float(offer.get("dph_base") or 0)
-        storage_hr = float(offer.get("storage_cost") or 0) * disk_gb / 730.0
-        dph = round(base + storage_hr, 4) if base else float(offer.get("dph_total") or 0)
-    except (TypeError, ValueError):
-        dph = float("nan")
-    if not math.isfinite(dph) or dph <= 0:
+    dph, base, storage_hr = _offer_price(offer, disk_gb)
+    if dph is None or not math.isfinite(dph) or dph <= 0:
         return {"refused": True, "reason": f"price of offer {offer_id} could not be determined from the API "
                 "(missing, not finite or not above 0)", "hint": "call search_offers again"}
     # --- max $/hr guard ---
@@ -1207,11 +1332,18 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         except Exception:
             return {"refused": True, "reason": "could not verify running instances (API error)",
                     "hint": "retry later; the check cannot be skipped"}
-        if len(active) >= lim["max_concurrent"]:
+        # v1.14 (range r1 M3): the list can lag a create; this tool's own recent creates (ledger) that the list
+        # does not show yet count toward the slot, the ceiling and the burn.
+        pending = _pending_creates(listed)
+        mine_pending = [p for p in pending if _owner(p["label"]) == me]
+        if len(active) + len(mine_pending) >= lim["max_concurrent"]:
             return {"refused": True, "reason": f"max_concurrent={lim['max_concurrent']} reached for consumer "
-                    f"'{me}' ({len(active)} '{own}' instances listed, any status). " + _limits_note()}
+                    f"'{me}' ({len(active)} '{own}' instances listed, any status"
+                    + (f", plus {len(mine_pending)} create(s) from the last {PENDING_CREATE_WINDOW_S // 60:g} min "
+                       "in the local ledger not listed yet (the list can lag; an unknown-outcome create counts)"
+                       if mine_pending else "") + "). " + _limits_note()}
         # --- account-wide ceiling (v1.11.1): ANY label counts, whatever its status ---
-        everyone = list(listed)  # v1.11.2: every entry counts, parseable or not
+        everyone = list(listed) + pending  # v1.11.2: every entry counts, parseable or not; v1.14: + pending
         if len(everyone) >= ACCOUNT_MAX_INSTANCES:
             return {"refused": True, "reason": f"account-wide ceiling reached: {len(everyone)} instances on the "
                     f"account (any label, any status) >= {ACCOUNT_MAX_INSTANCES} (one per known consumer; "
@@ -1241,6 +1373,14 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
         try:
             # never retry a create (double-rent risk); the CLI's own retries are why the settle window exists
             resp = _vastai_json(*create_args, retries=1, timeout=CREATE_TIMEOUT_S)
+            # v1.14 (range r1 M7/M2): a body that is not a dict with success true and an instance id is NOT a
+            # result: the instance may exist, so it takes the same settle/re-list path as a failed call.
+            if not isinstance(resp, dict) or resp.get("success") is not True \
+                    or _norm_id(resp.get("new_contract") or resp.get("instance_id")) is None:
+                shown = {k: v for k, v in resp.items() if k != "instance_api_key"} if isinstance(resp, dict) \
+                    else resp
+                raise CliError(f"create response not understood ({type(resp).__name__}: "
+                               f"{_mask_msg(str(shown)[:200])})", rc=0)
         except Exception as e:
             # Outcome unknown (a timeout can follow a server-side success, and the CLI retries the PUT on
             # 429/5xx/timeouts, so a final 4xx can mask an earlier success). We still hold the create lock, so
@@ -1263,6 +1403,7 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                     break
             api_status = getattr(e, "api_status", None)
             settled = relists == SETTLE_RELISTS and not relist_failed
+            refused = bool(not found and settled and api_status in REFUSAL_STATUSES)
             # v1.13: the FULL argv (masked, no length cap) + rc + stderr summary go to the ledger, so a
             # failed create can be reproduced and diagnosed; the returned message keeps the short form.
             _ledger("create_failed", offer_id=offer_id, label=full_label,
@@ -1271,6 +1412,7 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                     api_status=api_status, api_msg=getattr(e, "api_msg", None),
                     error=_mask_full(e), relist=(len(found) if relists else "failed"), relists=relists,
                     relist_failed=relist_failed,
+                    outcome=("recovered_by_label" if found else "refused_by_vast" if refused else "unknown"),
                     note="vastai CLI retries the create PUT on 429/502/503/504/timeouts; the status is the last attempt's")
             if not found:
                 if relists == 0:
@@ -1281,18 +1423,22 @@ def create_instance(offer_id: int, label: str = "job", disk_gb: int = 10,
                               + "; this is NOT proof that nothing was rented (the vastai CLI retries a create "
                               "on 429/5xx/timeouts, and the list can lag)")
                 hint = _create_fail_hint(api_status)
-                if settled and api_status in REFUSAL_STATUSES:
+                if refused:
                     # A final 400/403/404/410/422 and a settled empty re-list: most likely refused.
-                    return {"created": False, "refused_by_vast": True, "outcome_certain": False,
+                    return {"created": False, "refused_by_vast": True, "outcome": "refused_by_vast",
+                            "outcome_certain": False,
                             "status_code": api_status,
                             "reason": f"Vast most likely refused the create of offer {offer_id}: {api_status} "
                             f"{getattr(e, 'api_msg', '')}; {relist}; no retry was made", "hint": hint}
-                return {"created": False, "status_code": api_status,
-                        "error": f"create outcome unknown ({e}); {relist}; "
+                # v1.14 (range r1 M2): unknown is null, never False ("nothing rented"); E7: the error text is
+                # masked like the ledger copy and capped.
+                return {"created": None, "outcome": "unknown", "outcome_certain": False, "status_code": api_status,
+                        "error": f"create outcome unknown ({_mask_full(e)[:400]}); {relist}; "
                         "no retry was made (a create is never retried)", "hint": hint}
             resp = {"success": True, "new_contract": found[0].get("id"), "recovered_by_label": True}
         resp.pop("instance_api_key", None)  # SECURITY: strip secret
         iid = resp.get("new_contract") or resp.get("instance_id")
+        iid = _norm_id(iid) or iid
         _ledger("create", instance_id=iid, offer_id=offer_id, gpu=offer.get("gpu_name"),
                 dph_total=dph, label=full_label, max_lifetime_minutes=max_lifetime_minutes)
     return {"created": bool(resp.get("success")), "instance_id": iid, "offer_id": offer_id,

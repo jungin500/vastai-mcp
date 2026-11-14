@@ -204,6 +204,7 @@ for st in (None, "scheduling", "exited", "stopped", "offline", "loading", "creat
 # (2) race: 4 threads, max_concurrent=1, list reflects created instances
 def race(use_lock):
     created = []
+    open(server.LEDGER, "w").close()  # v1.14: recent ledger creates count (M3); each race starts clean
     def fj(*args, timeout=20, **_kw):
         if args[:2] in (("show", "instances-v1"), ("show", "instances")): return V1([{"id": c, "actual_status": None, "label": "mcp-master-job"} for c in list(created)])
         if args[:2] == ("show", "user"): return {"credit": 100}
@@ -303,7 +304,7 @@ for listed, label in (([], "refuse"), ([{"id": 99, "label": "mcp-master-t8"}], "
     check(f"(8) rc124 create makes exactly ONE create CLI call ({label})", ncreate == 1, calls)
     led = [json.loads(l) for l in open(server.LEDGER)]
     if label == "refuse":
-        check("(8) not found -> refused as unknown outcome", o.get("created") is False and "call list_instances" in o.get("hint", "") and not [x for x in led if x["event"] == "create"], o)
+        check("(8) not found -> refused as unknown outcome (v1.14 M2: created is None)", o.get("created") is None and o.get("outcome") == "unknown" and "call list_instances" in o.get("hint", "") and not [x for x in led if x["event"] == "create"], o)
     else:
         check("(8) found by label -> returned as created + ledger", o.get("created") is True and o["instance_id"] == 99 and [x["instance_id"] for x in led if x["event"] == "create"] == [99], (o, led))
 server._run = real_run; server.time.sleep = real_sleep
@@ -384,7 +385,7 @@ o = create(offer_id=7, disk_gb=10)
 check("(20) a non-listed env default image refuses too", o.get("refused") and "allowed-image list" in o["reason"], o)
 server.DEFAULT_IMAGE = saved_def
 for img, want in ((None, server.BUILTIN_DEFAULT_IMAGE), ("", server.BUILTIN_DEFAULT_IMAGE), (server.BUILTIN_DEFAULT_IMAGE, server.BUILTIN_DEFAULT_IMAGE)):
-    cargs.clear(); server._vastai_json = fj7; server._OFFER_CACHE.clear()
+    cargs.clear(); server._vastai_json = fj7; server._OFFER_CACHE.clear(); open(server.LEDGER, "w").close()
     server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
     o = create(offer_id=7, disk_gb=10, image=img)
     a = list(cargs[0]) if cargs else []
@@ -412,7 +413,8 @@ def fj_count(*args, timeout=20, **_kw):
     show_calls.append(args); return dict(SHOW)
 server._vastai_json = fj_count; log_calls.clear()
 o = gl_(5, tail=50)
-check("(R1) get_logs on an mcp- instance: one show, then logs", "hunter2" in (o.get("logs") or "") and len(show_calls) == 1
+check("(R1) get_logs on an mcp- instance: one show, then logs (v1.14 S4: masked)", "AWS_SECRET=[MASKED]" in (o.get("logs") or "")
+      and "hunter2" not in json.dumps(o) and len(show_calls) == 1
       and log_calls == [["logs", "5", "--tail", "50"]], (o, show_calls, log_calls))
 server._run = real_run
 # (R3) a non-dict `show instance` result refuses cleanly in run_remote, gpu_telemetry, get_logs
@@ -1006,7 +1008,7 @@ check("(V2) ledger create_failed: full argv (uncapped, >80 chars, ends --raw), r
 # V3: exit 0, empty stdout, empty stderr (the Hearth 2026-11-11 shape) -> unknown, explicit text
 o, led, st = run13(0, "", "", [])
 check("(V3) exit 0 + no output -> outcome unknown, nothing found by label, no retry, ledger has argv + rc",
-      o.get("created") is False and "create outcome unknown" in o.get("error", "") and "NOT proof" in o["error"]
+      o.get("created") is None and "create outcome unknown" in o.get("error", "") and "NOT proof" in o["error"]
       and "no retry was made" in o["error"] and st["created"] == 1
       and [x["rc"] for x in led if x["event"] == "create_failed"] == [0], (o, led))
 # V4: 5xx stays unknown (a server error can follow a server-side success)
@@ -1128,7 +1130,7 @@ cases = [(401, False, "API key"), (403, True, "forbidden"), (429, False, "rate-l
 for st12, refused, word in cases:
     o, led, st = run13(0, "", api(st12), [])
     check(f"(V12) {st12}: refused_by_vast={refused}, hint names '{word}', starts with list_instances, one create",
-          o.get("created") is False and bool(o.get("refused_by_vast")) is refused and o.get("status_code") == st12
+          o.get("created") is (False if refused else None) and bool(o.get("refused_by_vast")) is refused and o.get("status_code") == st12
           and word in o.get("hint", "") and o["hint"].startswith("call list_instances before ANY retry")
           and st["created"] == 1 and (refused or "create outcome unknown" in o.get("error", "")), o)
     txt = _j13.dumps(o).lower()
@@ -1152,7 +1154,7 @@ def run_late(appear_at):
             return _sp13.CompletedProcess(args, 0, _j13.dumps(V1([{"id": 88, "label": "mcp-master-v13"}] if show else [])), "")
         if args[:2] == ["show", "user"]: return _sp13.CompletedProcess(args, 0, _j13.dumps({"credit": 100}), "")
         raise AssertionError(args)
-    server._run = fr; server._OFFER_CACHE.clear()
+    server._run = fr; server._OFFER_CACHE.clear(); open(server.LEDGER, "w").close()
     server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
     return create(offer_id=7, disk_gb=10, label="v13", max_lifetime_minutes=30), st
 o, st = run_late(3)
@@ -1171,7 +1173,7 @@ def run_flaky():
             return _sp13.CompletedProcess(args, 0, _j13.dumps(V1([])), "")
         if args[:2] == ["show", "user"]: return _sp13.CompletedProcess(args, 0, _j13.dumps({"credit": 100}), "")
         raise AssertionError(args)
-    server._run = fr; server._OFFER_CACHE.clear()
+    server._run = fr; server._OFFER_CACHE.clear(); open(server.LEDGER, "w").close()
     server._cache_offer({"id": 7, "dph_base": 0.20, "storage_cost": 7.3, "gpu_name": "RTX 3090"})
     return create(offer_id=7, disk_gb=10, label="v13", max_lifetime_minutes=30), st
 o, st = run_flaky()
@@ -1208,7 +1210,7 @@ def fj13b(*args, timeout=20, deadline=None, retries=2, **_k):
     if args[:2] == ("show", "user"): return {"credit": 100}
     if args[:2] == ("create", "instance"): return {"success": True, "new_contract": 5}
     raise AssertionError(args)
-server._vastai_json = fj13b; server._OFFER_CACHE.clear()
+server._vastai_json = fj13b; server._OFFER_CACHE.clear(); open(server.LEDGER, "w").close()
 o = create(offer_id=7, disk_gb=10, label="v13c")
 cr = [x for x in seen13 if x[0] == ("create", "instance")]
 check("(V13) money F7: lookup/list/user carry a deadline; create timeout 20, retries 1",
@@ -1248,7 +1250,7 @@ def fj16(*args, timeout=20, deadline=None, **_k):
             clk16["t"] += min(30.0, max(0.0, deadline - clk16["t"])) if deadline is not None else 30.0
         return V1([])
     raise AssertionError(args)
-server._vastai_json = fj16; server._OFFER_CACHE.clear()
+server._vastai_json = fj16; server._OFFER_CACHE.clear(); open(server.LEDGER, "w").close()
 server._cache_offer({"id": 7, "dph_base": 0.2, "storage_cost": 0, "gpu_name": "X"})
 o = create(offer_id=7, disk_gb=10, label="v16")
 t16 = clk16["t"]
@@ -1293,6 +1295,175 @@ check("(V15) evidence F5a: plain RuntimeError on create -> ledger create_failed 
       and "create outcome unknown" in o.get("error", ""), (o, led))
 server._vastai_json = _vj
 server._sleep = _sl13
+server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
+
+# ---- v1.14: range review r1 fixes (each check fails on 875fff2, passes after) ----
+import json as _jr, subprocess as _spr, time as _tr
+def _try(fn):
+    try:
+        return fn()
+    except Exception as e:
+        return {"_raised": repr(e)[:200]}
+_lim_r = server._limits
+server._limits = lambda: {"max_concurrent": 1, "max_dph": 0.50, "min_runway_hours": 1, "max_lifetime_min": 60, "problems": {}}
+_sleep_r = server._sleep; server._sleep = lambda x: None
+def r1_world(listed=(), create_resp=None, create_exc=None, after=None):
+    st = {"creates": 0}
+    def fj(*args, timeout=20, **_k):
+        if args[:2] == ("show", "instances-v1"):
+            return V1(list(after if (after is not None and st["creates"]) else listed))
+        if args[:2] == ("show", "user"): return {"credit": 100}
+        if args[:2] == ("create", "instance"):
+            st["creates"] += 1
+            if create_exc: raise create_exc
+            return {"success": True, "new_contract": 4242} if create_resp is None else create_resp
+        raise AssertionError(args)
+    server._vastai_json = fj
+    return st
+def r1_offer(**o):
+    server._OFFER_CACHE.clear(); server._cache_offer({"id": 9001, "gpu_name": "X", "rentable": True, "rented": False, **o})
+def r1_create(label="r1"):
+    return _try(lambda: create(offer_id=9001, disk_gb=10, label=label, max_lifetime_minutes=30))
+def r1_led(lines):
+    with open(server.LEDGER, "w") as f:
+        for x in lines: f.write(_jr.dumps(x) + "\n")
+
+# X1: the cap uses max(base + storage, dph_total); a missing storage_cost is not free
+r1_led([]); st = r1_world(); r1_offer(dph_base=0.01, dph_total=0.9)
+o = r1_create()
+check("(R1-X1) dph_base 0.01, no storage_cost, dph_total 0.9 -> refused over the 0.50 cap, no create",
+      o.get("refused") is True and "exceeds" in o.get("reason", "") and st["creates"] == 0, o)
+r1_led([]); st = r1_world(); r1_offer(dph_base=0.2, storage_cost=7.3, dph_total=0.9)
+o = r1_create()
+check("(R1-X1) base+storage 0.3 but dph_total 0.9 -> refused (higher price wins)",
+      o.get("refused") is True and "0.9" in o.get("reason", "") and st["creates"] == 0, o)
+r1_led([]); st = r1_world(); r1_offer(dph_base=0.2)
+o = r1_create()
+check("(R1-X1) base only, no storage_cost, no dph_total -> price unknown, refused",
+      o.get("refused") is True and "could not be determined" in o.get("reason", "") and st["creates"] == 0, o)
+r1_led([]); st = r1_world(); r1_offer(dph_base=0.2, storage_cost=7.3, dph_total=0.25)
+o = r1_create()
+check("(R1-X1) base+storage 0.3 > dph_total 0.25 -> created at 0.3",
+      o.get("created") is True and o.get("price_per_hour") == 0.3 and st["creates"] == 1, o)
+
+# S1: masking (fake strings only)
+_b = "dXNlcjpwYXNzd29yZA=="; _gh = "ghp_" + "a1" * 18; _gp = "github_pat_" + "B2" * 15; _hf = "hf_" + "c3" * 15
+_sk = "sk-" + "d4" * 15; _jwt = "eyJhbGciOi.eyJzdWIiOjE.SflKxwRJSM"
+for nm, fn in (("_mask_msg", server._mask_msg), ("_mask_full", server._mask_full)):
+    for case, secret in ((f"Authorization: Basic {_b}", _b), (f"docker login -p hunt3rPW reg.example", "hunt3rPW"),
+                         (f"docker login --password=hunt3rPW", "hunt3rPW"), (f"cloned with {_gh} ok", _gh),
+                         (f"pat {_gp}", _gp), (f"hf {_hf}", _hf), (f"key {_sk}", _sk), (f"jwt {_jwt} end", _jwt)):
+        out = _try(lambda: fn(case))
+        check(f"(R1-S1) {nm} masks {case.split()[0]}.. ({secret[:6]}..)", isinstance(out, str) and secret not in out, out)
+
+# S2: ssh options for an untrusted host
+_cap = []
+_spr_run = server.subprocess.run
+server.subprocess.run = lambda argv, **k: _cap.append(argv) or _spr.CompletedProcess(argv, 0, "ok", "")
+_try(lambda: server._ssh({"public_ipaddr": "203.0.113.9", "direct_port_start": 2222}, "true", timeout=3, max_total=5))
+server.subprocess.run = _spr_run
+_a = _cap[0] if _cap else []
+_pairs = {(_a[k], _a[k + 1]) for k in range(len(_a) - 1)}
+for want in (("-F", "/dev/null"), ("-o", "IdentitiesOnly=yes"), ("-o", "ForwardAgent=no"),
+             ("-o", "ClearAllForwardings=yes"), ("-o", "PermitLocalCommand=no")):
+    check(f"(R1-S2) ssh argv has {' '.join(want)}", want in _pairs, _a)
+
+# M3: the tool's own recent ledger creates not yet listed count toward the slot / ceiling
+now_r = int(_tr.time())
+r1_led([{"ts": now_r - 5, "event": "create", "instance_id": 777, "label": "mcp-master-a", "dph_total": 0.3}])
+st = r1_world(); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+check("(R1-M3) a 5 s old own create not yet listed fills the slot -> refused, no second create",
+      o.get("refused") is True and "max_concurrent" in o.get("reason", "") and st["creates"] == 0, o)
+r1_led([{"ts": now_r - 5, "event": "create_failed", "label": "mcp-master-a", "outcome": "unknown"}])
+st = r1_world(); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+check("(R1-M3) a recent unknown-outcome create counts too -> refused", o.get("refused") is True and st["creates"] == 0, o)
+r1_led([{"ts": now_r - 5, "event": "create", "instance_id": 778, "label": "mcp-limenet-a", "dph_total": 0.3}])
+st = r1_world(listed=[{"id": 1, "label": None}, {"id": 2, "label": "website"}]); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+check("(R1-M3) another consumer's unlisted create counts toward the account ceiling -> refused",
+      o.get("refused") is True and "ceiling" in o.get("reason", "") and st["creates"] == 0, o)
+# negative controls (pass before and after): stale, destroyed, Vast-refused, listed
+for nm, led in (("11 min old", [{"ts": now_r - 660, "event": "create", "instance_id": 777, "label": "mcp-master-a"}]),
+                ("destroyed", [{"ts": now_r - 5, "event": "create", "instance_id": 777, "label": "mcp-master-a"},
+                               {"ts": now_r - 2, "event": "destroy", "instance_id": 777, "label": "mcp-master-a"}]),
+                ("refused_by_vast", [{"ts": now_r - 5, "event": "create_failed", "label": "mcp-master-a", "outcome": "refused_by_vast"}])):
+    r1_led(led); st = r1_world(); r1_offer(dph_base=0.2, storage_cost=7.3)
+    o = r1_create()
+    check(f"(R1-M3) control: {nm} ledger line does not block", o.get("created") is True and st["creates"] == 1, o)
+
+# M2 / M7: unknown is null; a non-dict or unsuccessful create body is outcome-unknown, never an exception
+r1_led([]); st = r1_world(create_resp=[{"new_contract": 5}]); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+_l = [_jr.loads(x) for x in open(server.LEDGER)]
+check("(R1-M7) create body is a list -> outcome unknown (created None), no exception, one create",
+      "_raised" not in o and o.get("created") is None and o.get("outcome") == "unknown" and st["creates"] == 1, o)
+check("(R1-M7) ... and a create_failed ledger line with outcome unknown",
+      [x.get("outcome") for x in _l if x.get("event") == "create_failed"] == ["unknown"], _l)
+r1_led([]); st = r1_world(create_resp="OK", after=[{"id": 31, "label": "mcp-master-r1"}]); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+check("(R1-M7) non-dict body but the label is listed after -> recovered: created True, id 31",
+      o.get("created") is True and o.get("instance_id") == 31, o)
+r1_led([]); st = r1_world(create_resp={"success": False, "msg": "no"}); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+check("(R1-M7) success:false body -> outcome unknown (not created False, no ledger create)",
+      o.get("created") is None and o.get("outcome") == "unknown"
+      and not [x for x in (_jr.loads(y) for y in open(server.LEDGER)) if x.get("event") == "create"], o)
+r1_led([]); st = r1_world(create_exc=RuntimeError("timed out")); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+check("(R1-M2) failed create with nothing listed -> created is None, outcome unknown, outcome_certain False",
+      o.get("created") is None and o.get("outcome") == "unknown" and o.get("outcome_certain") is False, o)
+
+# E7: the create-failure error text is masked
+r1_led([]); st = r1_world(create_exc=RuntimeError("boom --onstart-cmd x token=SEKRIT7 Authorization: Basic QUJDREVG")); r1_offer(dph_base=0.2, storage_cost=7.3)
+o = r1_create()
+check("(R1-E7) create-failure error masks token=/Authorization values", "SEKRIT7" not in _jr.dumps(o)
+      and "QUJDREVG" not in _jr.dumps(o) and "create outcome unknown" in o.get("error", ""), o)
+
+# S3: server create lock is 0600 (also when it existed 0644)
+server.LOCK_PATH.parent.mkdir(parents=True, exist_ok=True); open(server.LOCK_PATH, "a").close(); os.chmod(server.LOCK_PATH, 0o644)
+with server._create_lock() as _g: pass
+check("(R1-S3) create lock chmod 0600", stat.S_IMODE(os.stat(server.LOCK_PATH).st_mode) == 0o600, oct(os.stat(server.LOCK_PATH).st_mode))
+
+# E4: _same_id needs an int or digit-string id
+check("(R1-E4) _same_id: float 1.9 does not match 1", server._same_id({"id": 1.9}, 1) is False)
+check("(R1-E4) _same_id: True does not match 1", server._same_id({"id": True}, 1) is False)
+check("(R1-E4) _same_id: 1.0 does not match 1", server._same_id({"id": 1.0}, 1) is False)
+check("(R1-E4) control: '7' matches 7 and 7 matches 7", server._same_id({"id": "7"}, 7) and server._same_id({"id": 7}, 7))
+
+# S4: get_logs masked; run_remote stdout masked and capped
+_run_r = server._run
+server._run = lambda args, timeout=20: _spr.CompletedProcess(args, 0, "x" * 5000 + "\nhttp://h:8080/?token=JUPYTERSEK api_key=LOGSEK\n", "")
+server._vastai_json = lambda *a, **k: {"id": 5, "label": "mcp-master-job", "actual_status": "running", "public_ipaddr": "127.0.0.1", "direct_port_start": 2222}
+o = _try(lambda: tool("get_logs")(5))
+check("(R1-S4) get_logs masks ?token= and api_key=", "JUPYTERSEK" not in _jr.dumps(o) and "LOGSEK" not in _jr.dumps(o) and o.get("logs"), str(o)[-200:])
+server._run = _run_r
+_ssh_r = server._ssh
+server._ssh = lambda inst, cmd, **k: {"mode": "direct", "exit_code": 0, "stdout": "y" * 100000 + " secret=RRSEK", "stderr": "password: ERRSEK", "attempts": 1}
+o = _try(lambda: tool("run_remote")(5, "cat big"))
+server._ssh = _ssh_r
+check("(R1-S4) run_remote stdout capped at 64 KiB with stdout_truncated", len(o.get("stdout") or "") <= 65536
+      and o.get("stdout_truncated") is True, {k: (v if k != "stdout" else len(v)) for k, v in o.items()})
+check("(R1-S4) run_remote stdout/stderr masked", "RRSEK" not in _jr.dumps(o) and "ERRSEK" not in _jr.dumps(o), o.get("stderr"))
+
+# M9: budget_status with only a stopped instance must not say nothing is running / unlimited
+def _fj9(*a, **k):
+    if a[:2] == ("show", "user"): return {"credit": 10}
+    if a[:2] == ("show", "instances-v1"): return V1([{"id": 3, "label": "mcp-master-z", "actual_status": "exited", "dph_total": 0.02}])
+    raise AssertionError(a)
+server._vastai_json = _fj9
+o = _try(lambda: tool("budget_status")())
+check("(R1-M9) budget_status: a stopped instance -> note says storage still bills, not 'nothing is running'/'unlimited'",
+      "nothing is running" not in o.get("runway_note", "x nothing is running") and "unlimited" not in o.get("runway_note", "unlimited")
+      and "storage" in o.get("runway_note", "") and o.get("non_running_instances") == 1, o)
+
+# S7: e2e/mcp.json has no stale VASTAI_MCP_LABEL_PREFIX (the prefix is fixed in code)
+_e2e = _jr.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "mcp.json")))
+check("(R1-S7) e2e/mcp.json env has no VASTAI_MCP_LABEL_PREFIX", "VASTAI_MCP_LABEL_PREFIX" not in _e2e["mcpServers"]["vastai"]["env"]
+      and "VASTAI_MCP_LABEL_PREFIX" not in open(server.__file__).read(), _e2e)
+
+server._limits = _lim_r; server._sleep = _sleep_r
 server._vastai_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("reset by later test"))
 
 print("FAILED" if fails else "ALL PASS", fails)

@@ -58,7 +58,7 @@ def _ledger_creates():
                 try:
                     e = json.loads(line)
                     if isinstance(e, dict) and e.get("event") == "create" and _valid_id(e.get("instance_id")):
-                        out[e["instance_id"]] = e
+                        out[server._norm_id(e["instance_id"])] = e
                 except Exception:
                     continue
     except Exception:
@@ -78,17 +78,26 @@ def _config_lifetime():
     return server.BUILTIN_MAX_LIFETIME_MIN
 
 
+def _open_private(path, flags):
+    """v1.14 (range r1 S3): open a state file owner-only (0600), also when it already existed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), flags, 0o600)
+    os.fchmod(fd, 0o600)
+    return fd
+
+
 def _log(msg):
     try:
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(LOG_PATH, "a") as f:
+        with os.fdopen(_open_private(LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT), "a") as f:
             f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + " " + msg + "\n")
     except Exception:
         pass
 
 
 def _valid_id(v):
-    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+    """v1.14 (range r1 E5): a positive int or an int-like digit string (server._norm_id); was int only, so an
+    mcp- instance listed with id "5" was never destroyed."""
+    return server._norm_id(v) is not None
 
 
 def _num(v):
@@ -123,7 +132,8 @@ def _write_json(path, obj):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(obj))
+        with os.fdopen(_open_private(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w") as f:
+            f.write(json.dumps(obj))
         os.replace(tmp, path)
     except Exception:
         pass
@@ -140,8 +150,7 @@ def _read_json(path, default):
 def _alert(kind, instance_id=None, **kw):
     line = {"ts": _time(), "kind": kind, "instance_id": instance_id, **kw}
     try:
-        ALERT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(ALERT_PATH, "a") as f:
+        with os.fdopen(_open_private(ALERT_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT), "a") as f:
             f.write(json.dumps(line) + "\n")
     except Exception:
         pass
@@ -203,10 +212,10 @@ def _plan(insts, creates, cfg_life, now, seen=None, notes=None):
     for i in insts:
         if not isinstance(i, dict) or not server._is_managed(i.get("label")):
             continue
-        iid = i.get("id")
-        if not _valid_id(iid):
-            _log(f"skipped mcp- instance with invalid id {iid!r}"[:300])
-            notes.append(("invalid_id", None, {"id": repr(iid)[:60], "label": str(i.get("label"))[:60]}))
+        iid = server._norm_id(i.get("id"))
+        if iid is None:
+            _log(f"skipped mcp- instance with invalid id {i.get('id')!r}"[:300])
+            notes.append(("invalid_id", None, {"id": repr(i.get("id"))[:60], "label": str(i.get("label"))[:60]}))
             continue
         c = creates.get(iid)
         life = c.get("max_lifetime_minutes") if c else None
@@ -240,8 +249,7 @@ def run(argv=None):
     fd = None
     try:
         try:
-            LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(LOCK_PATH), os.O_RDWR | os.O_CREAT, 0o644)
+            fd = _open_private(LOCK_PATH, os.O_RDWR | os.O_CREAT)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             _log("skipped: another watchdog run holds the lock")

@@ -4,6 +4,20 @@ A local **MCP server + agent docs** for renting and managing Vast.ai GPU instanc
 
 ---
 
+## v1.14 — 2026-11-14 — range review r1 (6a06145..6581e80) fixes
+Reviewers ln-vastai-review-money-r1 / -sec-r1 / -exec-r1; lead's classification JUDGE-r1.md. DECISION (M4) and DEFERRED items untouched.
+- 💰 X1 (major): the price cap uses the HIGHER of `dph_base + storage_cost*disk/730` (only when both are finite numbers) and a valid `dph_total`; a missing `storage_cost` no longer counts as free (0.01 base vs 0.9 total was created under a 0.50 cap). Neither valid → refused.
+- 💰 M3 (major): `create_instance` counts this checkout's own ledger `create` lines (and `create_failed` lines not refused by Vast) from the last 10 min that the list does not show yet toward `max_concurrent`, the account ceiling and the burn (`PENDING_CREATE_WINDOW_S`). A lagging list right after a create no longer admits a second rent.
+- 💰 M2/M7: an unknown create outcome returns `created: null`, `outcome: "unknown"`, `outcome_certain: false` (was `created: false`); a Vast refusal adds `outcome: "refused_by_vast"`. A create body that is not a dict with `success: true` and an instance id goes through the settle/re-list path (ledger `create_failed`, `outcome` field) instead of raising.
+- 🔒 S1 (major): masking covers `Authorization: Basic|Bearer|Token|Digest|Negotiate <value>` (the credential, not just the scheme), `-p X` / `--password X|=X`, and bare `ghp_/gho_/ghu_/ghs_/ghr_`, `github_pat_`, `hf_`, `sk-` and JWT shapes.
+- 🔒 S2 (major): ssh to rented hosts runs with `-F /dev/null -o IdentitiesOnly=yes -o ForwardAgent=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ForwardX11=no`.
+- 🔒 S3: the create lock and the watchdog log, alert, heartbeat, fails, seen and lock files are 0600 (also when they existed).
+- 🔒 S4/E7: `get_logs` output and `run_remote` stdout/stderr are masked; `run_remote` stdout keeps the last 64 KiB (`stdout_truncated`, `stdout_total_chars`); the create-failure error text is masked.
+- 🧱 E4/E5: ids are normalised by `_norm_id` (int or 1-18 digit string; floats/bools are no id): `_same_id` no longer matches 1.9 or True to 1, and the watchdog destroys an `mcp-` instance listed with a string id.
+- 📝 M9: `budget_status` no longer says "unlimited — nothing is running" while non-running instances exist (they bill storage); new `non_running_instances`.
+- 📝 S7: `e2e/mcp.json` drops the stale `VASTAI_MCP_LABEL_PREFIX` (the prefix is fixed in code).
+- 🧪 `test_offline.py` 463 PASS (R1-* checks), `test_watchdog.py` 68 PASS; every R1 item has a check that fails on 875fff2 (see FIX-r1.md). Updated existing checks: unknown outcome `created is None`, get_logs masked, watchdog accepts id "1", tests that run several creates reset the ledger.
+
 ## v1.13.1 — 2026-11-12 — review r1 of v1.13: a failed create is never "refused" on one re-list; hints per status; lookup errors surfaced
 
 - 🧱 money F1 (major): the vastai CLI retries the create PUT on 429/502/503/504 and timeouts (vastai 1.0.13 `api/client.py:24`, `:102-137`), so a final 4xx can hide an earlier attempt that rented. After a failed create the server now re-lists `SETTLE_RELISTS`=4 times, `SETTLE_GAP_S`=4 s apart, under the create lock. `refused_by_vast: true` (now with `outcome_certain: false`, worded "most likely refused") only for a final 400/403/404/410/422 AND four successful empty re-lists; 401, 408, 409, 425, 429, 5xx, timeouts or any failed re-list stay "create outcome unknown". Every failure text says the empty re-list is NOT proof that nothing was rented, and every hint starts "call list_instances before ANY retry". A create is still never retried.
