@@ -13,3 +13,10 @@ state/mcp-config.json
 raw-captures/
 e2e/transcript.jsonl
 state/*.log
+state/.create.lock
+state/.watchdog.lock
+state/watchdog.alert
+state/watchdog.heartbeat
+state/watchdog-seen.json
+state/watchdog-fails.json
+state/*.tmp

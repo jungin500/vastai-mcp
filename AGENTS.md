@@ -22,7 +22,7 @@ Detailed per-command references live in [`docs/sections/`](docs/sections/). Raw 
 3. **GPU billing starts only at `actual_status == running`; storage billing starts at creation.** Destroy to stop *all* billing. `[D]`
 4. **`destroy` is irreversible and deletes the disk.** Always pass **`-y`** in automation or it hangs on a prompt. `[D][E]`
 5. **Use SSH for anything inside a running instance.** `vastai execute` is broken (§6.3) and `vastai copy` local↔instance failed (§6.4) — use `ssh`/`scp`. `[E]`
-6. **Single-controller rule for fleets:** exactly one actor should create/destroy instances and own a ledger; label everything and reconcile, or you get "I made 1 VM but see 2." See [`state/CONVENTIONS.md`](state/CONVENTIONS.md).
+6. **Single-controller rule for fleets:** exactly one actor should create/destroy instances and own a ledger; label everything and reconcile, or you get "I made 1 VM but see 2." See [`state/CONVENTIONS.md`](state/CONVENTIONS.md). Via the MCP (v1.11), each consumer (`VASTAI_MCP_CONSUMER` = `master`/`limenet`/`hearth`) labels `mcp-<consumer>-<label>` and has one slot; v1.11.1 adds an account-wide ceiling of 3 instances of any label (see README).
 7. **Never assume — verify.** If a fact is `[?]`, test it on a cheap instance before depending on it.
 
 ---
@@ -110,7 +110,11 @@ Key `create instance` flags `[H]`:
 
 **Images** `[D]` — `@vastai-automatic-tag` auto-resolves the right tag per machine:
 - `vastai/base-image:@vastai-automatic-tag` — minimal Ubuntu, **fastest to load** (used in our test; **has no `/workspace` dir** — use `/root` or `/tmp`, or `mkdir`) `[E]`
-- `vastai/pytorch:@vastai-automatic-tag`, `vastai/vllm:…`, `vastai/comfy:…` — heavier, model-ready.
+- `vastai/pytorch:@vastai-automatic-tag`, `vastai/vllm:…`, `vastai/comfy:…` — heavier, model-ready Vast images (raw CLI only; the MCP refuses them).
+
+**Via the MCP**, `create_instance` accepts only the images in `ALLOWED_IMAGES` (`mcp-server/server.py`, edited by JungIn): today only `vastai/base-image:@vastai-automatic-tag`. The pytorch, vllm and comfy images above are refused.
+
+**Self-stop timer:** the MCP's onstart sets a `kill -9 1` timer, but a Docker test on 2026-11-05 showed it does not stop the container (`kill -9 1` from inside a container is ignored by PID 1; Agentic-Engineering `openspec/changes/open-items-gpu-window/evidence/stop-timer-docker-test.md`). Destroy by hand; do not count on it.
 
 `nvidia-smi` is available regardless of image (driver is mounted by the host) — our base-image showed driver 580.126.20 / CUDA 13.0. `[E]`
 

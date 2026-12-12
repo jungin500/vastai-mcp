@@ -3,7 +3,7 @@
 Creates the cheapest guarded instance, waits for running, reads telemetry, then
 ALWAYS destroys (finally:). A deadman switch should be armed externally as backstop.
 
-Run: uv run --project mcp-server python mcp-server/smoke_lifecycle.py
+Run: VASTAI_MCP_CONSUMER=<master|limenet|hearth> uv run --project mcp-server python mcp-server/smoke_lifecycle.py
 """
 import asyncio
 import json

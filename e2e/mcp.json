@@ -10,9 +10,9 @@
         "/ABS/PATH/vastai-mcp/mcp-server/server.py"
       ],
       "env": {
+        "VASTAI_MCP_CONSUMER": "<consumer>",
         "VASTAI_MCP_MAX_DPH": "0.30",
-        "VASTAI_MCP_MAX_CONCURRENT": "1",
-        "VASTAI_MCP_LABEL_PREFIX": "mcp-"
+        "VASTAI_MCP_MAX_CONCURRENT": "1"
       }
     }
   }
